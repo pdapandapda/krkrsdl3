@@ -212,6 +212,11 @@ void TVPPreNormalizeStorageName(ttstr& name)
 {
     // if the name is an OS's native expression, change it according
     // with the TVP storage system naming rule.
+    if (name.StartsWith(TJS_N("sdmc:/")))
+    {
+        name = ttstr(TJS_N("file://.")) + ttstr(name.c_str() + 5);
+        return;
+    }
     tjs_int namelen = name.GetLen();
     if (namelen == 0)
         return;

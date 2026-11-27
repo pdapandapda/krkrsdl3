@@ -42,6 +42,7 @@
 #endif
 #endif
 
+
 static SDL_Window* tvp_window;
 static SDL_Renderer* tvp_renderer = NULL;
 static SDL_GLContext tvp_glContext = NULL;
@@ -59,7 +60,7 @@ static bool TVPCreateWindowForBackend(const std::string& renderer)
     // -offscreen：窗口自始至终不显示，只保留渲染目标（测试宿主离屏跑）
     if (krkrsdl3::TVPAutoTestOffscreen())
         flags |= SDL_WINDOW_HIDDEN;
-#if defined(_KRKRSDL3_IOS)
+#if defined(_KRKRSDL3_IOS) || defined(_KRKRSDL3_SWITCH)
     flags |= SDL_WINDOW_FULLSCREEN;
     flags &= ~SDL_WINDOW_RESIZABLE;
 #endif
@@ -209,22 +210,46 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
         return SDL_APP_FAILURE;
     }
 
-    // 参数解析
-    if (!TVPParseArguments(argc, argv))
+    try
+    {
+        SDL_Log("[DEBUG] Step 1: TVPParseArguments...");
+        if (!TVPParseArguments(argc, argv))
+        {
+            SDL_Log("[DEBUG] TVPParseArguments returned false.");
+            return SDL_APP_FAILURE;
+        }
+        SDL_Log("[DEBUG] Step 2: TVPParseArguments OK, renderer=%s", TVPSettings.renderer.c_str());
+    }
+    catch (const eTJSError& e)
+    {
+        SDL_Log("[CRASH] TVPParseArguments eTJSError: %s", e.GetMessage().AsStdString().c_str());
         return SDL_APP_FAILURE;
+    }
+    catch (const std::exception& e)
+    {
+        SDL_Log("[CRASH] TVPParseArguments exception: %s", e.what());
+        return SDL_APP_FAILURE;
+    }
+    catch (...)
+    {
+        SDL_Log("[CRASH] TVPParseArguments unknown exception!");
+        return SDL_APP_FAILURE;
+    }
 
-    // 测试宿主开关（-offscreen / -silent / -frames / -dump / -at_harness）
     krkrsdl3::TVPAutoTestSetup();
     if (krkrsdl3::TVPAutoTestSilent())
         SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
 
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_Log("[DEBUG] Step 3: SDL_Init(VIDEO|AUDIO)...");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
-    { // for format converter
-        SDL_Log("Fail to initialize SDL.");
+    {
+        SDL_Log("[CRASH] Fail to initialize SDL: %s", SDL_GetError());
         return SDL_APP_FAILURE;
     }
 
-    // 窗口（按所选后端决定标志位；创建失败时回退软渲染）
+    SDL_Log("[DEBUG] Step 4: TVPCreateWindowForBackend(%s)...", TVPSettings.renderer.c_str());
     if (!TVPCreateWindowForBackend(TVPSettings.renderer))
     {
         SDL_Log("Window creation failed for renderer %s, falling back to software.",
@@ -248,11 +273,30 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     // 初始化时不显示
     SDL_HideWindow(tvp_window);
 
-    // 启动游戏
-    Application = new tTVPApplication;
-    if (!::Application->StartApplication())
+    SDL_Log("[DEBUG] Init video/renderer done, starting Application...");
+    try
     {
-        SDL_Log("Game Start Failed.");
+        Application = new tTVPApplication;
+        SDL_Log("[DEBUG] tTVPApplication constructed, calling StartApplication()...");
+        if (!::Application->StartApplication())
+        {
+            SDL_Log("[DEBUG] StartApplication() returned false.");
+            return SDL_APP_FAILURE;
+        }
+    }
+    catch (const eTJSError& e)
+    {
+        SDL_Log("[CRASH] eTJSError: %s", e.GetMessage().AsStdString().c_str());
+        return SDL_APP_FAILURE;
+    }
+    catch (const std::exception& e)
+    {
+        SDL_Log("[CRASH] std::exception: %s", e.what());
+        return SDL_APP_FAILURE;
+    }
+    catch (...)
+    {
+        SDL_Log("[CRASH] Unknown C++ exception in StartApplication!");
         return SDL_APP_FAILURE;
     }
 
@@ -275,7 +319,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     return SDL_APP_CONTINUE;
 }
 
-#if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS)
+#if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS) || defined(_KRKRSDL3_SWITCH)
 // 触屏事件机制（Android / WASM / iOS 移动端）
 //
 // 移动端没有鼠标指针，只有一个"手指"，所以这里做一层 触屏 -> 鼠标 的映射：
@@ -371,6 +415,7 @@ void releaseHeldButton(bool generateClick)
     Finger& f = fingers.begin()->second;
     sendMouseEvent(SDL_BUTTON_LEFT, SDL_EVENT_MOUSE_BUTTON_UP, f.x, f.y, generateClick);
 }
+void handleFingerMotion(const SDL_TouchFingerEvent& e);
 void handleFingerDown(const SDL_TouchFingerEvent& e)
 {
     // 上一根手指还按着左键没松开就又按下新手指：先松开左键，避免按键卡住
@@ -641,10 +686,16 @@ void handleFingerMotion(const SDL_TouchFingerEvent& e)
 
 void sendMouseEvent(int button, int eventType, float pX, float pY, bool generateClick)
 {
-    int windowWidth, windowHeight;
+    int windowWidth = 0, windowHeight = 0;
     SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    if (windowWidth <= 0) windowWidth = TVPSettings.window_width;
+    if (windowHeight <= 0) windowHeight = TVPSettings.window_height;
     int pixelX = static_cast<int>(pX * windowWidth);
     int pixelY = static_cast<int>(pY * windowHeight);
+#ifdef _KRKRSDL3_SWITCH
+    SDL_Log("[MOUSE] btn=%d type=%d pos=(%d,%d) win=(%dx%d) click=%d",
+            button, (int)eventType, pixelX, pixelY, windowWidth, windowHeight, (int)generateClick);
+#endif
 
     tTVPMouseButton tmp = mbX1;
     switch (button)
@@ -676,8 +727,10 @@ void sendMouseEvent(int button, int eventType, float pX, float pY, bool generate
 }
 void sendMouseMotion(float pX, float pY)
 {
-    int windowWidth, windowHeight;
+    int windowWidth = 0, windowHeight = 0;
     SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    if (windowWidth <= 0) windowWidth = TVPSettings.window_width;
+    if (windowHeight <= 0) windowHeight = TVPSettings.window_height;
     int pixelX = static_cast<int>(pX * windowWidth);
     int pixelY = static_cast<int>(pY * windowHeight);
     krkrsdl3::KRKR_Trig_MouseMove(pixelX,pixelY);
@@ -716,7 +769,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
         // 切后台 / 失焦：清空触摸状态，避免残留手指把下一次触摸当成双指
         case SDL_EVENT_WINDOW_FOCUS_LOST:
         {
-#if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS)
+#if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS) || defined(_KRKRSDL3_SWITCH)
             releaseHeldButton(false);
             fingers.clear();
             _state = STATE_IDLE;
@@ -751,7 +804,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
             krkrsdl3::KRKR_Trig_TextInput(data);
             break;
         }
-#if defined(_KRKRSDL3_WINDOWS) || defined(_KRKRSDL3_LINUX) || defined(_KRKRSDL3_EMSCRIPTEN)  || defined(_KRKRSDL3_MACOS) || defined(_KRKRSDL3_ANDROID)
+#if defined(_KRKRSDL3_WINDOWS) || (defined(_KRKRSDL3_LINUX) && !defined(_KRKRSDL3_SWITCH)) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_MACOS) || defined(_KRKRSDL3_ANDROID)
         // 鼠标事件
         // Android 上启用这一支是为了接住 NimbusVN 虚拟输入层注入的真实鼠标事件；
         // SDL 由触摸合成的鼠标事件（which == SDL_TOUCH_MOUSEID）必须过滤掉，
@@ -871,11 +924,31 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
     return SDL_APP_CONTINUE;
 }
 
+#ifdef _KRKRSDL3_SWITCH
+extern "C" void SwitchPumpNativeTouch(void (*cb)(uint64_t id, float x, float y, int type));
+static void OnSwitchNativeTouch(uint64_t id, float x, float y, int type)
+{
+    SDL_TouchFingerEvent fe = {};
+    fe.fingerID = (SDL_FingerID)id;
+    fe.x = x;
+    fe.y = y;
+    if (type == 1)
+        handleFingerDown(fe);
+    else if (type == 2)
+        handleFingerMotion(fe);
+    else if (type == 3)
+        handleFingerUp(fe);
+}
+#endif
+
 SDL_AppResult SDL_AppIterate(void* appstate)
 {
     // 按住不动超过阈值 -> 补发左键按下
 #if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS)
     pollHoldToPress();
+#endif
+#ifdef _KRKRSDL3_SWITCH
+    SwitchPumpNativeTouch(OnSwitchNativeTouch);
 #endif
     if (!::Application->Run())
         return SDL_APP_SUCCESS;
@@ -985,6 +1058,9 @@ int TVPDrawSceneOnce(int interval)
     }
     else
     {
+#ifdef _KRKRSDL3_SWITCH
+        SwitchPumpNativeTouch(OnSwitchNativeTouch);
+#endif
         return remain;
     }
 }
