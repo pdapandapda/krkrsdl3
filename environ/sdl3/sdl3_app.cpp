@@ -233,6 +233,29 @@ static bool load_fallback_target_from_txt(const char* txt_path, std::string& out
     return found;
 }
 
+#ifdef _KRKRSDL3_SWITCH
+static void openAllConnectedGamepads() {
+    int gpCount = 0;
+    SDL_JoystickID* gpIds = SDL_GetGamepads(&gpCount);
+    if (gpIds) {
+        for (int i = 0; i < gpCount; ++i) {
+            SDL_Gamepad* gp = SDL_OpenGamepad(gpIds[i]);
+            SDL_Log("[SWITCH_PAD] open gamepad id=%u ok=%d", (unsigned)gpIds[i], gp != nullptr);
+        }
+        SDL_free(gpIds);
+    }
+    int jsCount = 0;
+    SDL_JoystickID* jsIds = SDL_GetJoysticks(&jsCount);
+    if (jsIds) {
+        for (int i = 0; i < jsCount; ++i) {
+            SDL_Joystick* js = SDL_OpenJoystick(jsIds[i]);
+            SDL_Log("[SWITCH_PAD] open joystick id=%u ok=%d", (unsigned)jsIds[i], js != nullptr);
+        }
+        SDL_free(jsIds);
+    }
+}
+#endif
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
     krkrsdl3::TVPAutoTestSetup();
@@ -242,7 +265,11 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_Log("[DEBUG] Step 0: SDL_Init(VIDEO|AUDIO)...");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO
+#ifdef _KRKRSDL3_SWITCH
+        | SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK
+#endif
+    ))
     {
         SDL_Log("[CRASH] Fail to initialize SDL: %s", SDL_GetError());
         return SDL_APP_FAILURE;
@@ -381,6 +408,9 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 #endif
     if (!krkrsdl3::TVPAutoTestOffscreen())
         SDL_ShowWindow(tvp_window);
+#ifdef _KRKRSDL3_SWITCH
+    openAllConnectedGamepads();
+#endif
 
     // 初始帧数
     SDL_AppIterate(NULL);
@@ -823,10 +853,225 @@ static float g_mouseDownX = 0.0f;
 static float g_mouseDownY = 0.0f;
 #endif
 
+
+#ifdef _KRKRSDL3_SWITCH
+namespace {
+constexpr float STICK_DEADZONE = 0.15f;
+constexpr float STICK_CURSOR_SPEED = 0.55f;
+constexpr Uint64 STICK_SCROLL_INTERVAL_MS = 110;
+
+
+
+bool g_stickCursorVisible = false;
+float g_stickCursorX = 0.5f;
+float g_stickCursorY = 0.5f;
+float g_leftStickX = 0.0f;
+float g_leftStickY = 0.0f;
+float g_rightStickY = 0.0f;
+Uint64 g_lastStickTickMs = 0;
+Uint64 g_lastScrollTickMs = 0;
+bool g_stickLeftDown = false;
+bool g_stickRightDown = false;
+bool g_stickCtrlDown = false;
+
+inline float applyDeadzone(Sint16 raw) {
+    float norm = static_cast<float>(raw) / 32767.0f;
+    if (norm < -1.0f) norm = -1.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    float mag = norm < 0.0f ? -norm : norm;
+    if (mag <= STICK_DEADZONE) return 0.0f;
+    float sign = norm < 0.0f ? -1.0f : 1.0f;
+    return sign * ((mag - STICK_DEADZONE) / (1.0f - STICK_DEADZONE));
+}
+
+inline void updateStickCursor(Uint64 nowMs) {
+    if (g_lastStickTickMs == 0) {
+        g_lastStickTickMs = nowMs;
+        return;
+    }
+    float dt = static_cast<float>(nowMs - g_lastStickTickMs) / 1000.0f;
+    g_lastStickTickMs = nowMs;
+    if (dt <= 0.0f) return;
+    if (dt > 0.05f) dt = 0.05f;
+
+    if (g_stickCursorVisible && (g_leftStickX != 0.0f || g_leftStickY != 0.0f)) {
+        float nextX = g_stickCursorX + g_leftStickX * STICK_CURSOR_SPEED * dt;
+        float nextY = g_stickCursorY + g_leftStickY * STICK_CURSOR_SPEED * dt;
+        if (nextX < 0.0f) nextX = 0.0f;
+        if (nextX > 1.0f) nextX = 1.0f;
+        if (nextY < 0.0f) nextY = 0.0f;
+        if (nextY > 1.0f) nextY = 1.0f;
+        float dx = nextX - g_stickCursorX;
+        float dy = nextY - g_stickCursorY;
+        if ((dx * dx + dy * dy) >= (0.002f * 0.002f)) {
+            g_stickCursorX = nextX;
+            g_stickCursorY = nextY;
+            sendMouseMotion(g_stickCursorX, g_stickCursorY);
+        }
+    }
+
+    if (g_rightStickY != 0.0f && (nowMs - g_lastScrollTickMs >= STICK_SCROLL_INTERVAL_MS)) {
+        int dy = (g_rightStickY < 0.0f) ? 1 : -1;
+        sendMouseScroll(0, dy, g_stickCursorX, g_stickCursorY);
+        g_lastScrollTickMs = nowMs;
+    }
+}
+
+inline void drawGlCursorRect(int cx, int cy, int w, int h, int winH, float r, float g, float b) {
+    if (w <= 0 || h <= 0) return;
+    int x0 = cx - w / 2;
+    int y0 = cy - h / 2;
+    int glY = winH - (y0 + h);
+    glScissor(x0, glY, w, h);
+    glClearColor(r, g, b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+inline void hideStickCursorOnTouch() {
+    g_stickCursorVisible = false;
+    g_leftStickX = 0.0f;
+    g_leftStickY = 0.0f;
+    g_rightStickY = 0.0f;
+    if (g_stickLeftDown) {
+        g_stickLeftDown = false;
+        sendMouseEvent(SDL_BUTTON_LEFT, SDL_EVENT_MOUSE_BUTTON_UP, g_stickCursorX, g_stickCursorY, true);
+    }
+    if (g_stickRightDown) {
+        g_stickRightDown = false;
+        sendMouseEvent(SDL_BUTTON_RIGHT, SDL_EVENT_MOUSE_BUTTON_UP, g_stickCursorX, g_stickCursorY, true);
+    }
+}
+
+inline void renderStickCursor() {
+    if (!g_stickCursorVisible) return;
+    int winW = 0, winH = 0;
+    SDL_GetWindowSize(tvp_window, &winW, &winH);
+    if (winW <= 0) winW = TVPSettings.window_width;
+    if (winH <= 0) winH = TVPSettings.window_height;
+    if (winW <= 0 || winH <= 0) return;
+
+    int px = static_cast<int>(g_stickCursorX * static_cast<float>(winW));
+    int py = static_cast<int>(g_stickCursorY * static_cast<float>(winH));
+
+    if (tvp_glContext) {
+        GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+        GLint prevScissor[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+        GLfloat prevClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+
+        glEnable(GL_SCISSOR_TEST);
+        drawGlCursorRect(px, py, 24, 6, winH, 1.0f, 1.0f, 1.0f);
+        drawGlCursorRect(px, py, 6, 24, winH, 1.0f, 1.0f, 1.0f);
+        drawGlCursorRect(px, py, 18, 2, winH, 0.05f, 0.05f, 0.05f);
+        drawGlCursorRect(px, py, 2, 18, winH, 0.05f, 0.05f, 0.05f);
+
+        glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+        glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
+        if (!scissorWasEnabled) {
+            glDisable(GL_SCISSOR_TEST);
+        }
+        return;
+    }
+
+    SDL_Renderer* r = tvp_renderer ? tvp_renderer : SDL_GetRenderer(tvp_window);
+    if (r) {
+        SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+        SDL_FRect hBar{ static_cast<float>(px) - 10.0f, static_cast<float>(py) - 1.5f, 20.0f, 3.0f };
+        SDL_FRect vBar{ static_cast<float>(px) - 1.5f, static_cast<float>(py) - 10.0f, 3.0f, 20.0f };
+        SDL_RenderFillRect(r, &hBar);
+        SDL_RenderFillRect(r, &vBar);
+        SDL_SetRenderDrawColor(r, 20, 20, 20, 255);
+        SDL_RenderPoint(r, static_cast<float>(px), static_cast<float>(py));
+    }
+}
+} // namespace
+#endif
+
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
 {
     switch (event->type)
     {
+#ifdef _KRKRSDL3_SWITCH
+        case SDL_EVENT_GAMEPAD_ADDED:
+        {
+            SDL_Gamepad* gp = SDL_OpenGamepad(event->gdevice.which);
+            SDL_Log("[SWITCH_PAD] added which=%u ok=%d", (unsigned)event->gdevice.which, gp != nullptr);
+            break;
+        }
+        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+        {
+            float v = applyDeadzone(event->jaxis.value);
+            if (event->jaxis.axis == 0) {
+                g_leftStickX = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            } else if (event->jaxis.axis == 1) {
+                g_leftStickY = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            } else if (event->jaxis.axis == 3) {
+                g_rightStickY = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            }
+            break;
+        }
+
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        {
+            float v = applyDeadzone(event->gaxis.value);
+            if (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+                g_leftStickX = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            } else if (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+                g_leftStickY = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            } else if (event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
+                g_rightStickY = v;
+                if (v != 0.0f) g_stickCursorVisible = true;
+            }
+            break;
+        }
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        {
+            bool down = (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            Uint8 btn = event->gbutton.button;
+            SDL_Log("[PAD_BTN] down=%d btn=%u cursorVis=%d", (int)down, (unsigned)btn, (int)g_stickCursorVisible);
+            if (btn == SDL_GAMEPAD_BUTTON_NORTH && down) {
+                extern bool g_showFpsOverlay;
+                g_showFpsOverlay = !g_showFpsOverlay;
+            }
+            if (btn == SDL_GAMEPAD_BUTTON_WEST) {
+                if (down && !g_stickCtrlDown) {
+                    g_stickCtrlDown = true;
+                    krkrsdl3::KRKR_Trig_KeyDown(SDL_SCANCODE_LCTRL);
+                } else if (!down && g_stickCtrlDown) {
+                    g_stickCtrlDown = false;
+                    krkrsdl3::KRKR_Trig_KeyUp(SDL_SCANCODE_LCTRL);
+                }
+            }
+            if (g_stickCursorVisible) {
+                Uint32 evType = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+                if (btn == SDL_GAMEPAD_BUTTON_EAST) {
+                    if (down && !g_stickLeftDown) {
+                        g_stickLeftDown = true;
+                        sendMouseEvent(SDL_BUTTON_LEFT, evType, g_stickCursorX, g_stickCursorY, true);
+                    } else if (!down && g_stickLeftDown) {
+                        g_stickLeftDown = false;
+                        sendMouseEvent(SDL_BUTTON_LEFT, evType, g_stickCursorX, g_stickCursorY, true);
+                    }
+                } else if (btn == SDL_GAMEPAD_BUTTON_SOUTH) {
+                    if (down && !g_stickRightDown) {
+                        g_stickRightDown = true;
+                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, g_stickCursorX, g_stickCursorY, true);
+                    } else if (!down && g_stickRightDown) {
+                        g_stickRightDown = false;
+                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, g_stickCursorX, g_stickCursorY, true);
+                    }
+                }
+            }
+            break;
+        }
+#endif
         // 退出
         case SDL_EVENT_QUIT:
         {
@@ -975,6 +1220,10 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
 #if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS)
         // 触屏事件
         case SDL_EVENT_FINGER_DOWN:
+#ifdef _KRKRSDL3_SWITCH
+            hideStickCursorOnTouch();
+#endif
+
             handleFingerDown(event->tfinger);
             break;
         case SDL_EVENT_FINGER_UP:
@@ -997,6 +1246,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
 extern "C" void SwitchPumpNativeTouch(void (*cb)(uint64_t id, float x, float y, int type));
 static void OnSwitchNativeTouch(uint64_t id, float x, float y, int type)
 {
+    hideStickCursorOnTouch();
     SDL_TouchFingerEvent fe = {};
     fe.fingerID = (SDL_FingerID)id;
     fe.x = x;
@@ -1026,6 +1276,9 @@ SDL_AppResult SDL_AppIterate(void* appstate)
     SDL_GetWindowSize(tvp_window, &RW, &RH);
     // 合成器完成渲染（清屏/绘制/呈现全部由当前渲染后端负责）
     krkrsdl3::TVPRenderOnce(RW, RH);
+#ifdef _KRKRSDL3_SWITCH
+    updateStickCursor(SDL_GetTicks());
+#endif
     // 自动测试分支
     if (krkrsdl3::TVPAutoTestActive())
     {
@@ -1045,6 +1298,8 @@ SDL_AppResult SDL_Fail()
 
 void SDL_AppQuit(void* appstate, SDL_AppResult result)
 {
+#ifdef _KRKRSDL3_SWITCH
+#endif
     // -dump=PATH：退出前把最后一帧落盘
     const char* dumpPath = krkrsdl3::TVPAutoTestDumpPath();
     if (dumpPath && *dumpPath && !krkrsdl3::TVPAutoTestSaveFrame(dumpPath))
@@ -1357,7 +1612,107 @@ void TVPRenderPresentBackend()
     SDL_RenderPresent(tvp_renderer);
 }
 
+bool g_showFpsOverlay = true;
+
+namespace {
+Uint64 g_fpsLastTickMs = 0;
+int g_fpsFrameCount = 0;
+int g_currentFpsTenths = 0;
+
+inline void drawFpsRect(int x, int y, int w, int h, int winH, float r, float g, float b, float a) {
+    if (w <= 0 || h <= 0) return;
+    int glY = winH - (y + h);
+    glScissor(x, glY, w, h);
+    glClearColor(r, g, b, a);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+inline void drawFpsDigit(int digit, int x, int y, int w, int h, int t, int winH) {
+    static const uint8_t kSegMask[10] = {
+        0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+    };
+    if (digit < 0 || digit > 9) return;
+    uint8_t mask = kSegMask[digit];
+    int halfH = h / 2;
+    float r = 0.15f, g = 1.0f, b = 0.25f, a = 1.0f;
+
+    if (mask & (1 << 0)) drawFpsRect(x, y, w, t, winH, r, g, b, a);
+    if (mask & (1 << 1)) drawFpsRect(x + w - t, y, t, halfH + t / 2, winH, r, g, b, a);
+    if (mask & (1 << 2)) drawFpsRect(x + w - t, y + halfH, t, h - halfH, winH, r, g, b, a);
+    if (mask & (1 << 3)) drawFpsRect(x, y + h - t, w, t, winH, r, g, b, a);
+    if (mask & (1 << 4)) drawFpsRect(x, y + halfH, t, h - halfH, winH, r, g, b, a);
+    if (mask & (1 << 5)) drawFpsRect(x, y, t, halfH + t / 2, winH, r, g, b, a);
+    if (mask & (1 << 6)) drawFpsRect(x, y + halfH - t / 2, w, t, winH, r, g, b, a);
+}
+
+inline void updateAndRenderFpsOverlay() {
+    Uint64 now = SDL_GetTicks();
+    if (g_fpsLastTickMs == 0) g_fpsLastTickMs = now;
+    g_fpsFrameCount++;
+    Uint64 elapsed = now - g_fpsLastTickMs;
+    if (elapsed >= 500) {
+        g_currentFpsTenths = static_cast<int>((g_fpsFrameCount * 10000ULL + elapsed / 2) / elapsed);
+        if (g_currentFpsTenths > 9999) g_currentFpsTenths = 9999;
+        g_fpsFrameCount = 0;
+        g_fpsLastTickMs = now;
+    }
+
+    if (!g_showFpsOverlay) return;
+    if (!tvp_window) return;
+    int winW = 1280, winH = 720;
+    SDL_GetWindowSize(tvp_window, &winW, &winH);
+    if (winW <= 0 || winH <= 0) return;
+
+    int digits[4];
+    int count = 0;
+    int val = g_currentFpsTenths;
+    if (val >= 1000) {
+        digits[count++] = (val / 1000) % 10;
+        digits[count++] = (val / 100) % 10;
+        digits[count++] = (val / 10) % 10;
+        digits[count++] = val % 10;
+    } else if (val >= 100) {
+        digits[count++] = (val / 100) % 10;
+        digits[count++] = (val / 10) % 10;
+        digits[count++] = val % 10;
+    } else {
+        digits[count++] = (val / 10) % 10;
+        digits[count++] = val % 10;
+    }
+
+    const int padX = 16, padY = 16, digitW = 14, digitH = 24, thick = 3, gap = 6, dotW = 4, bgPad = 6;
+    int totalW = count * digitW + (count - 1) * gap + dotW + gap;
+
+    GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    GLint prevScissor[4] = {0, 0, winW, winH};
+    GLfloat prevClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+
+    glEnable(GL_SCISSOR_TEST);
+    drawFpsRect(padX - bgPad, padY - bgPad, totalW + bgPad * 2, digitH + bgPad * 2, winH, 0.05f, 0.05f, 0.05f, 0.85f);
+
+    int curX = padX;
+    for (int i = 0; i < count; ++i) {
+        if (i == count - 1) {
+            drawFpsRect(curX, padY + digitH - dotW, dotW, dotW, winH, 0.15f, 1.0f, 0.25f, 1.0f);
+            curX += dotW + gap;
+        }
+        drawFpsDigit(digits[i], curX, padY, digitW, digitH, thick, winH);
+        curX += digitW + gap;
+    }
+
+    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+    glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
+    if (!scissorWasEnabled) glDisable(GL_SCISSOR_TEST);
+}
+} // namespace
+
 void TVPSwapBuffersBackend()
 {
+    updateAndRenderFpsOverlay();
+#ifdef _KRKRSDL3_SWITCH
+    renderStickCursor();
+#endif
     SDL_GL_SwapWindow(tvp_window);
 }

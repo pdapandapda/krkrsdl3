@@ -172,8 +172,8 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         return false;
     }
 
-    SDL_Window* win = SDL_CreateWindow("Kirikiri SDL3 Launcher", 1280, 720,
-                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL);
+    SDL_Window* win = SDL_CreateWindow("Kirikiri SDL3 Launcher", 1920, 1080,
+                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
     if (!win) {
         SDL_Log("[LAUNCHER] SDL_CreateWindow failed: %s", SDL_GetError());
         TTF_Quit();
@@ -235,6 +235,9 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
+            } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
+                       ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                SDL_SetRenderLogicalPresentation(renderer, 1280, 720, SDL_LOGICAL_PRESENTATION_LETTERBOX);
             }
         }
 
