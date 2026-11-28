@@ -21,6 +21,7 @@
 #include "TVPSettings.h"
 #include "TVPCompositor.h"
 #include "TVPDebug.h"
+#include "switch_launcher.h"
 
 #include "backend/SWRenderBackend.h"
 #ifdef _KRKRSDL3_USE_OPENGL
@@ -201,19 +202,100 @@ static bool TVPInitRenderBackend()
     return true;
 }
 
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static bool load_fallback_target_from_txt(const char* txt_path, std::string& out_path) {
+    std::FILE* fp = std::fopen(txt_path, "r");
+    if (!fp) return false;
+    char buf[1024];
+    bool found = false;
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        line = line.substr(first);
+        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+            line = line.substr(1, line.size() - 2);
+        }
+        if (!line.empty()) {
+            out_path = line;
+            found = true;
+            break;
+        }
+    }
+    std::fclose(fp);
+    return found;
+}
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
-    // exeName gameNamey args
-    if (argc < 2)
+    krkrsdl3::TVPAutoTestSetup();
+    if (krkrsdl3::TVPAutoTestSilent())
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_Log("[DEBUG] Step 0: SDL_Init(VIDEO|AUDIO)...");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
     {
-        SDL_Log("At least two parameters are required.");
+        SDL_Log("[CRASH] Fail to initialize SDL: %s", SDL_GetError());
         return SDL_APP_FAILURE;
+    }
+
+    // exeName gameNamey args; fallback to sdmc:/krkrsdl3_target.txt or built-in launcher
+    std::string fallback_arg0;
+    std::string fallback_arg1;
+    char* fallback_argv[3] = { nullptr, nullptr, nullptr };
+    int eff_argc = argc;
+    char** eff_argv = argv;
+
+    if (argc < 2 || !argv || !argv[1] || argv[1][0] == '\0')
+    {
+        bool resolved = false;
+        if (load_fallback_target_from_txt("sdmc:/krkrsdl3_target.txt", fallback_arg1))
+        {
+            resolved = true;
+            SDL_Log("[FALLBACK] Loaded target from sdmc:/krkrsdl3_target.txt: %s", fallback_arg1.c_str());
+        }
+#ifdef _KRKRSDL3_SWITCH
+        else if (krkrsdl3::RunSwitchGameLauncher(fallback_arg1))
+        {
+            resolved = true;
+            SDL_Log("[LAUNCHER] Selected target: %s", fallback_arg1.c_str());
+        }
+        else
+        {
+            SDL_Log("[LAUNCHER] Cancelled by user.");
+            return SDL_APP_SUCCESS;
+        }
+#endif
+        if (resolved)
+        {
+            fallback_arg0 = (argv && argc > 0 && argv[0] && argv[0][0] != '\0')
+                                ? argv[0]
+                                : "sdmc:/switch/krkrsdl3.nro";
+            fallback_argv[0] = fallback_arg0.data();
+            fallback_argv[1] = fallback_arg1.data();
+            eff_argc = 2;
+            eff_argv = fallback_argv;
+        }
+        else
+        {
+            SDL_Log("At least two parameters are required.");
+            return SDL_APP_FAILURE;
+        }
     }
 
     try
     {
         SDL_Log("[DEBUG] Step 1: TVPParseArguments...");
-        if (!TVPParseArguments(argc, argv))
+        if (!TVPParseArguments(eff_argc, eff_argv))
         {
             SDL_Log("[DEBUG] TVPParseArguments returned false.");
             return SDL_APP_FAILURE;
@@ -233,19 +315,6 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     catch (...)
     {
         SDL_Log("[CRASH] TVPParseArguments unknown exception!");
-        return SDL_APP_FAILURE;
-    }
-
-    krkrsdl3::TVPAutoTestSetup();
-    if (krkrsdl3::TVPAutoTestSilent())
-        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
-
-    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
-    SDL_Log("[DEBUG] Step 3: SDL_Init(VIDEO|AUDIO)...");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO))
-    {
-        SDL_Log("[CRASH] Fail to initialize SDL: %s", SDL_GetError());
         return SDL_APP_FAILURE;
     }
 
