@@ -104,54 +104,89 @@ constexpr float kGearCy = 43.0f;
 constexpr float kGearRadius = 20.0f;
 constexpr float kGearHitR = 30.0f;
 
-// 用 triangle list 画齿轮：8 个齿 + 圆盘 + 中心孔。
-// 不走字体里的 ⚙ 字形，DroidSansFallback 不一定有，画出来更可控。
-static void AppendDisc(std::vector<SDL_Vertex>& v, float cx, float cy, float radius,
-                       const SDL_FColor& c, int segments = 28)
+// 齿轮是程序化生成的贴图：8 个梯形齿 + 圆盘 + 中心孔。
+// 不用 SDL_RenderGeometry —— Switch 2 走软件渲染器（画进 SDL_Surface），
+// 软件渲染器不支持 geometry；贴图方式在两个后端上都成立。
+// 生成时按 4 倍超采样，缩小采样时自带抗锯齿。
+static SDL_Texture* g_gearTexture[2] = {nullptr, nullptr};
+static int g_gearTextureKey[2] = {-1, -1};
+
+static int GearPixelSize(float radius, float scale)
 {
-    for (int i = 0; i < segments; ++i) {
-        const float a1 = static_cast<float>(i) * 6.2831853f / segments;
-        const float a2 = static_cast<float>(i + 1) * 6.2831853f / segments;
-        v.push_back({{cx, cy}, c, {0.0f, 0.0f}});
-        v.push_back({{cx + cosf(a1) * radius, cy + sinf(a1) * radius}, c, {0.0f, 0.0f}});
-        v.push_back({{cx + cosf(a2) * radius, cy + sinf(a2) * radius}, c, {0.0f, 0.0f}});
-    }
+    return static_cast<int>(radius * 1.10f * 2.0f * scale * 4.0f);
 }
 
-static void DrawGear(SDL_Renderer* renderer, float cx, float cy, float radius, bool hot)
+static SDL_Texture* GetGearTexture(SDL_Renderer* renderer, float radius, bool hot, float scale)
 {
-    const SDL_FColor body = hot ? SDL_FColor{0.62f, 0.82f, 1.0f, 1.0f}
-                                : SDL_FColor{0.80f, 0.85f, 0.93f, 1.0f};
-    const SDL_FColor hole{0.118f, 0.141f, 0.204f, 1.0f}; // 与顶栏同色，形成"孔"
+    const int idx = hot ? 1 : 0;
+    const int key = GearPixelSize(radius, scale);
+    if (g_gearTexture[idx] && g_gearTextureKey[idx] == key)
+        return g_gearTexture[idx];
 
-    std::vector<SDL_Vertex> v;
-    v.reserve(8 * 6 + 28 * 3 + 28 * 3);
-
-    // 齿：8 个梯形
-    constexpr int teeth = 8;
-    for (int i = 0; i < teeth; ++i) {
-        const float a0 = static_cast<float>(i) * 6.2831853f / teeth;
-        const float half = 0.115f;
-        const float r0 = radius * 0.80f;
-        const float r1 = radius * 1.10f;
-        const float a1 = a0 - half, a2 = a0 + half;
-        const float p0x = cx + cosf(a1) * r0, p0y = cy + sinf(a1) * r0;
-        const float p1x = cx + cosf(a2) * r0, p1y = cy + sinf(a2) * r0;
-        const float p2x = cx + cosf(a2) * r1, p2y = cy + sinf(a2) * r1;
-        const float p3x = cx + cosf(a1) * r1, p3y = cy + sinf(a1) * r1;
-        v.push_back({{p0x, p0y}, body, {0.0f, 0.0f}});
-        v.push_back({{p1x, p1y}, body, {0.0f, 0.0f}});
-        v.push_back({{p2x, p2y}, body, {0.0f, 0.0f}});
-        v.push_back({{p0x, p0y}, body, {0.0f, 0.0f}});
-        v.push_back({{p2x, p2y}, body, {0.0f, 0.0f}});
-        v.push_back({{p3x, p3y}, body, {0.0f, 0.0f}});
+    if (g_gearTexture[idx]) {
+        SDL_DestroyTexture(g_gearTexture[idx]);
+        g_gearTexture[idx] = nullptr;
     }
-    // 齿轮主体盘
-    AppendDisc(v, cx, cy, radius * 0.86f, body);
-    // 中心孔
-    AppendDisc(v, cx, cy, radius * 0.34f, hole);
 
-    SDL_RenderGeometry(renderer, nullptr, v.data(), static_cast<int>(v.size()), nullptr, 0);
+    const int px = key;
+    SDL_Surface* s = SDL_CreateSurface(px, px, SDL_PIXELFORMAT_RGBA32);
+    if (!s)
+        return nullptr;
+
+    const float c = px * 0.5f;
+    const float R = c / 1.10f;            // 外齿半径 1.10R 正好贴边
+    constexpr float kToothHalf = 0.115f;  // 每个齿的半角
+    constexpr float kTeeth = 8.0f;
+    const float step = 6.2831853f / kTeeth;
+
+    const int bodyR = hot ? 158 : 204, bodyG = hot ? 209 : 217, bodyB = hot ? 255 : 237;
+    const int holeR = 30, holeG = 36, holeB = 52;
+
+    SDL_LockSurface(s);
+    auto* base = static_cast<u8*>(s->pixels);
+    for (int y = 0; y < px; ++y) {
+        u8* row = base + static_cast<size_t>(y) * s->pitch;
+        const float dy = (y + 0.5f) - c;
+        for (int x = 0; x < px; ++x) {
+            const float dx = (x + 0.5f) - c;
+            const float r = std::sqrt(dx * dx + dy * dy);
+
+            bool inside = r <= 0.86f * R;
+            if (!inside && r <= 1.10f * R) {
+                const float a = std::atan2(dy, dx);
+                float m = std::fmod(a + step * 0.5f, step);
+                if (m < 0.0f)
+                    m += step;
+                if (std::fabs(m - step * 0.5f) <= kToothHalf)
+                    inside = true;
+            }
+            if (!inside)
+                continue;
+
+            const bool isHole = r <= 0.34f * R;
+            row[x * 4 + 0] = static_cast<u8>(isHole ? holeR : bodyR);
+            row[x * 4 + 1] = static_cast<u8>(isHole ? holeG : bodyG);
+            row[x * 4 + 2] = static_cast<u8>(isHole ? holeB : bodyB);
+            row[x * 4 + 3] = 255;
+        }
+    }
+    SDL_UnlockSurface(s);
+
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer, s);
+    SDL_DestroySurface(s);
+    g_gearTexture[idx] = tex;
+    g_gearTextureKey[idx] = key;
+    return tex;
+}
+
+static void DrawGear(SDL_Renderer* renderer, float cx, float cy, float radius, bool hot, float scale)
+{
+    SDL_Texture* tex = GetGearTexture(renderer, radius, hot, scale > 0.0f ? scale : 1.0f);
+    if (!tex)
+        return;
+    const float outer = radius * 1.10f;
+    const SDL_FRect dst{cx - outer, cy - outer, outer * 2.0f, outer * 2.0f};
+    SDL_RenderTexture(renderer, tex, nullptr, &dst);
 }
 
 static void LauncherTouchCallback(uint64_t /*id*/, float x, float y, int type)
@@ -211,7 +246,19 @@ static bool HasGameMarker(const std::string& dir_path)
     return FileExists(base + "data.xp3") || FileExists(base + "startup.tjs");
 }
 
-static std::vector<BrowserEntry> ListDirectory(const std::string& current_dir)
+// 上次运行的目标是不是"启动文件"（data.xp3 / startup.tjs / *.xp3）。
+// 这类路径要按"游戏目录"来预选，不能直接高亮文件本身。
+static bool IsLaunchTargetName(const std::string& path)
+{
+    const size_t slash = path.find_last_of('/');
+    const std::string name = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    if (strcasecmp(name.c_str(), "startup.tjs") == 0)
+        return true;
+    const size_t len = name.size();
+    return len > 4 && strcasecmp(name.c_str() + len - 4, ".xp3") == 0;
+}
+
+std::vector<BrowserEntry> ListDirectory(const std::string& current_dir)
 {
     std::string norm = NormalizeDir(current_dir);
     std::vector<BrowserEntry> entries;
@@ -319,26 +366,68 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                 native_w, native_h);
     }
 
-    SDL_Window* win = SDL_CreateWindow("Kirikiri SDL3 Launcher", native_w, native_h,
-                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
+    SDL_Window* win = nullptr;
+    SDL_Surface* canvas = nullptr;
+    SDL_Renderer* renderer = nullptr;
+
+#if defined(_KRKRSDL3_SWITCH2)
+    // Switch 2（libounce / VI2）上 SDL 那条路走不通：默认 NWindow 没有 binder
+    // 缓冲队列，SDL 的 Switch 视频驱动和 EGL 都靠 dequeue/queue 提交画面，
+    // 这些调用在 Switch 2 上会失败 —— renderer 建得出来、present 却什么都不
+    // 上屏，表现就是"选择器没有渲染"、全黑。
+    // 改用 libnx 的软件 framebuffer（framebuffer.h 明确说明这是 Switch 2 上
+    // 唯一可用的路径）：CPU 画到 SDL_Surface，再 framebufferBegin/End 提交。
+    canvas = SDL_CreateSurface(native_w, native_h, SDL_PIXELFORMAT_RGBA32);
+    if (!canvas) {
+        SDL_Log("[LAUNCHER] SDL_CreateSurface failed: %s", SDL_GetError());
+        TTF_Quit();
+        return false;
+    }
+    renderer = SDL_CreateSoftwareRenderer(canvas);
+    if (!renderer) {
+        SDL_Log("[LAUNCHER] SDL_CreateSoftwareRenderer failed: %s", SDL_GetError());
+        SDL_DestroySurface(canvas);
+        TTF_Quit();
+        return false;
+    }
+
+    Framebuffer fb{};
+    const bool fb_ok = R_SUCCEEDED(framebufferCreate(&fb, nwindowGetDefault(), native_w, native_h,
+                                                     PIXEL_FORMAT_RGBA_8888, 2)) &&
+                       R_SUCCEEDED(framebufferMakeLinear(&fb));
+    SDL_Log("[LAUNCHER] software canvas %dx%d, framebuffer ok=%d", native_w, native_h, (int)fb_ok);
+
+    auto presentCanvas = [&]() {
+        if (!fb_ok)
+            return;
+        u32 stride = 0;
+        void* dst = framebufferBegin(&fb, &stride);
+        if (!dst)
+            return;
+        const auto* src = static_cast<const u8*>(canvas->pixels);
+        for (int y = 0; y < native_h; ++y)
+            std::memcpy(static_cast<u8*>(dst) + static_cast<size_t>(y) * stride,
+                        src + static_cast<size_t>(y) * canvas->pitch,
+                        static_cast<size_t>(native_w) * 4);
+        framebufferEnd(&fb);
+    };
+#else
+    win = SDL_CreateWindow("Kirikiri SDL3 Launcher", native_w, native_h,
+                           SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
     if (!win) {
         SDL_Log("[LAUNCHER] SDL_CreateWindow failed: %s", SDL_GetError());
         TTF_Quit();
         return false;
     }
 
-    // Switch 2（libounce + OunceVK-GL）上 SDL 的默认驱动选择可能失败：
-    // SDL3 的 Switch 视频驱动直接对 NWindow 做 EGL 建面，libounce 那边不一定
-    // 认同一套原生窗口类型。这里把可用的驱动全列出来，再逐个显式尝试，
-    // 失败原因逐条打进日志 —— 否则只有一句 "Couldn't find matching render driver"，
-    // 什么也判断不了。
-    SDL_Renderer* renderer = nullptr;
+    // 列出可用驱动并逐个显式尝试，失败原因逐条打进日志 —— 否则只有一句
+    // "Couldn't find matching render driver"，什么也判断不了。
     {
         const int driver_count = SDL_GetNumRenderDrivers();
         for (int i = 0; i < driver_count; ++i)
             SDL_Log("[LAUNCHER] render driver[%d]=%s", i, SDL_GetRenderDriver(i));
 
-        // 先确保 EGL 已加载（Switch 1 上这一步必须在建 GL 上下文之前）
+        // 先确保 EGL 已加载（建 GL 上下文之前）
         if (!SDL_GL_LoadLibrary(nullptr))
             SDL_Log("[LAUNCHER] SDL_GL_LoadLibrary failed: %s", SDL_GetError());
         else
@@ -360,6 +449,9 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
         return false;
     }
     SDL_SetRenderVSync(renderer, 1);
+
+    auto presentCanvas = [&]() { SDL_RenderPresent(renderer); };
+#endif
 
     // 布局坐标固定按 1280x720 写，实际输出由 render scale 拉伸到原生分辨率
     // （便携 1.0x，TV 1.5x）。不用 logical presentation：Switch 后端上它
@@ -411,22 +503,32 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
     padInitializeDefault(&pad);
 
     std::string current_dir = DirExists("sdmc:/kirikiri") ? "sdmc:/kirikiri" : "sdmc:/";
-    // 上次跑过的目标：先切到它所在的目录，再把光标停在它上面。
-    // 这样从 hbmenu 进来直接就能 A 继续上次那个游戏。
+
+    // 上次跑过的目标：把光标停在它上面，但**不停在启动文件本身**。
+    // 上次是 sdmc:/kirikiri/motoyan/data.xp3 这种启动文件时，如果直接高亮
+    // data.xp3，玩家一进来按一下 A 就又把上次的游戏拉起来了（看起来像"自动加载"）。
+    // 改成高亮它所在的游戏目录：A 进目录、再 A 启动，两次动作都由玩家确认。
+    std::string wanted_path;
     if (!cfg.last_target.empty()) {
-        std::string parent = GetParentDir(NormalizeDir(cfg.last_target));
-        if (DirExists(parent))
-            current_dir = parent;
+        const std::string target = NormalizeDir(cfg.last_target);
+        const std::string parent = GetParentDir(target);
+        if (IsLaunchTargetName(target)) {
+            const std::string grandparent = GetParentDir(parent);
+            current_dir = DirExists(grandparent) ? grandparent : current_dir;
+            wanted_path = parent;
+        } else {
+            current_dir = DirExists(parent) ? parent : current_dir;
+            wanted_path = target;
+        }
     }
     std::vector<BrowserEntry> items = ListDirectory(current_dir);
     int selected = 0;
     int scroll_offset = 0;
     const int visible_rows = 8;
 
-    if (!cfg.last_target.empty() && !items.empty()) {
-        const std::string wanted = NormalizeDir(cfg.last_target);
+    if (!wanted_path.empty() && !items.empty()) {
         for (size_t i = 0; i < items.size(); ++i) {
-            if (NormalizeDir(items[i].full_path) == wanted) {
+            if (NormalizeDir(items[i].full_path) == wanted_path) {
                 selected = static_cast<int>(i);
                 break;
             }
@@ -553,7 +655,7 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
             DrawText(renderer, font_sub,
                      std::string(Tr("保存到 ", "Saved to ")) + kSwitchConfigPath,
                      50.0f, 56.0f, SDL_Color{150, 162, 185, 255});
-            DrawGear(renderer, kGearCx, kGearCy, kGearRadius, true);
+            DrawGear(renderer, kGearCx, kGearCy, kGearRadius, true, applied_scale);
 
             // 两行：0 = 渲染后端，1 = FPS 开关
             const float row_y[2] = {140.0f, 232.0f};
@@ -629,7 +731,7 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                         "B: back to list    +: exit    changes are saved to ini immediately"),
                      50.0f, 664.0f, SDL_Color{185, 198, 224, 255});
 
-            SDL_RenderPresent(renderer);
+            presentCanvas();
             SDL_Delay(16);
             continue;
         }
@@ -795,7 +897,7 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
         DrawText(renderer, font_title, std::string(Tr("当前目录: ", "Directory: ")) + current_dir, 50.0f, 24.0f,
                  SDL_Color{240, 244, 255, 255});
         // 右上角齿轮：设置入口（触屏可点）
-        DrawGear(renderer, kGearCx, kGearCy, kGearRadius, false);
+        DrawGear(renderer, kGearCx, kGearCy, kGearRadius, false, applied_scale);
 
         // 列表区
         if (items.empty()) {
@@ -859,7 +961,7 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                     "Stick / D-pad: select    L / R: page    -: settings (or the gear)    +: exit"),
                  50.0f, 692.0f, SDL_Color{140, 155, 182, 255});
 
-        SDL_RenderPresent(renderer);
+        presentCanvas();
         SDL_Delay(16);
     }
 
@@ -875,7 +977,12 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
     if (font_item) TTF_CloseFont(font_item);
     if (font_sub) TTF_CloseFont(font_sub);
     SDL_DestroyRenderer(renderer);
+#if defined(_KRKRSDL3_SWITCH2)
+    framebufferClose(&fb);
+    SDL_DestroySurface(canvas);
+#else
     SDL_DestroyWindow(win);
+#endif
     TTF_Quit();
 
     return accepted;
