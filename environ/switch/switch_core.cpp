@@ -20,13 +20,41 @@ static void SDLCALL SwitchLogCallback(void* userdata, int category, SDL_LogPrior
     fflush(stderr);
 }
 
-// 临时诊断：SDL3 的 Switch 后端探不到核数（sysctlbyname 未实现），会兜底返回 1。
-// 这里同时打印内核给出的核掩码，并实测 std::thread 是否真的跨核并行，
-// 用来确认"引擎并行分片"在本机能否拿到收益。启动时执行一次，约 100ms。
+// 当前进程实际能用几个核 —— 唯一数据源，不写死。
+//
+// svcGetInfo(InfoType_CoreMask) 返回的是"本进程被允许使用的核 ID 位掩码"，
+// 它会随启动方式变化：
+//   - 从 hbmenu 启动（applet 模式）      → 0x7，3 核
+//   - 经 Sphaira 以应用模式启动           → 0xF，4 核
+//   - 后继机型（Switch 2 之类，6/8 核）   → 掩码自然更多位
+// 所以这里每次调用都重新问内核，不做一次性缓存，免得把首次探测结果钉死。
+// out_mask 可为 nullptr；返回可用核数，内核拒绝时退化为 1。
+extern "C" int SwitchAvailableCoreCount(u64* out_mask)
+{
+    u64 mask = 0;
+    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || mask == 0)
+    {
+        if (out_mask)
+            *out_mask = 0;
+        return 1;
+    }
+    if (out_mask)
+        *out_mask = mask;
+
+    int cores = 0;
+    for (u64 m = mask; m; m >>= 1)
+        cores += (int)(m & 1u);
+    return cores > 0 ? cores : 1;
+}
+
+// 诊断：打印核掩码、可用核数、是否为 Application 模式，
+// 并实测 std::thread 是否真的跨核并行。启动时执行一次，约 100ms。
 static void SwitchBenchMultiThread()
 {
-    const int kShards = 3;
     const int kIters = 12000000;
+    // 分片数跟着实际可用核数走：hbmenu(3 核) / Sphaira 应用模式(4 核) /
+    // 后继机型(6 核以上) 都按探测值来，超采样上限避免线程爆掉。
+    const int kShards = std::min(SwitchAvailableCoreCount(nullptr), 8);
     auto work = [](int iters) -> uint32_t
     {
         uint32_t x = 0x9e3779b9u;
@@ -58,13 +86,14 @@ static void SwitchBenchMultiThread()
     const double msParallel = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
     u64 mask = 0;
-    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
-    int cores = 0;
-    for (u64 m = mask; m; m >>= 1)
-        cores += (int)(m & 1u);
+    const int cores = SwitchAvailableCoreCount(&mask);
+    bool isApp = false;
+    u64 appFlag = 0;
+    if (R_SUCCEEDED(svcGetInfo(&appFlag, InfoType_IsApplication, CUR_PROCESS_HANDLE, 0)))
+        isApp = (appFlag != 0);
 
-    SDL_Log("[MT] coremask=0x%llx cores=%d  serial=%.0fms  %d-way=%.0fms  speedup=%.2fx  (chk=%u)",
-            (unsigned long long)mask, cores, msSerial, kShards, msParallel,
+    SDL_Log("[MT] coremask=0x%llx cores=%d app-mode=%d  serial=%.0fms  %d-way=%.0fms  speedup=%.2fx  (chk=%u)",
+            (unsigned long long)mask, cores, (int)isApp, msSerial, kShards, msParallel,
             msSerial / (msParallel > 0.0 ? msParallel : 1.0), acc);
 }
 
@@ -78,6 +107,12 @@ extern "C" void userAppInit(void)
     nxlinkStdio();
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+
+    // 绘制/缩放的分片线程数改为"自动"：TVPGetThreadNum() 在 0 时会去问
+    // TVPGetProcessorNum()，也就是上面那套动态核掩码探测。hbmenu 下 3 核、
+    // Sphaira 应用模式下 4 核、后继机型更多，无需改代码。
+    extern int TVPDrawThreadNum;
+    TVPDrawThreadNum = 0;
 
     SwitchBenchMultiThread();
 }

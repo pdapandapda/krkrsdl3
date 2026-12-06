@@ -16,6 +16,8 @@
 #include <vector>
 
 extern "C" void SwitchPumpNativeTouch(void (*cb)(uint64_t id, float x, float y, int type));
+// 与真实运行时同一个探测函数（switch_core.cpp）：核掩码随启动方式/机型变化
+extern "C" int SwitchAvailableCoreCount(u64* out_mask);
 
 namespace krkrsdl3 {
 namespace {
@@ -540,6 +542,18 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
             std::string last_line = "上次运行: ";
             last_line += cfg.last_target.empty() ? std::string("（无）") : cfg.last_target;
             DrawText(renderer, font_sub, last_line, 50.0f, 430.0f, SDL_Color{150, 162, 185, 255});
+
+            // 实时核数：hbmenu(applet)=3，Sphaira 应用模式=4，后继机型更多。
+            // 与引擎里 TVPGetProcessorNum() 用的是同一个来源。
+            {
+                u64 mask = 0;
+                const int cores = SwitchAvailableCoreCount(&mask);
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "可用核心: %d 核（coremask 0x%llx）", cores,
+                              (unsigned long long)mask);
+                DrawText(renderer, font_sub, std::string(buf), 50.0f, 462.0f,
+                         SDL_Color{150, 162, 185, 255});
+            }
 
             if (settings_saved_tick != 0 && (now - settings_saved_tick) < 2000) {
                 DrawText(renderer, font_sub, std::string("已保存"), 760.0f, 376.0f,

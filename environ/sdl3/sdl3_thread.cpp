@@ -19,6 +19,8 @@
 
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_log.h>
+#include <atomic>
 #include <thread>
 #include <vector>
 #if defined(__APPLE__)
@@ -284,6 +286,26 @@ int TVPGetThreadNum(void)
 //---------------------------------------------------------------------------
 void TVPExecThreadTask(int numThreads, TVP_THREAD_TASK_FUNC func)
 {
+#ifdef _KRKRSDL3_SWITCH
+    // 统计多分片任务到底有没有真的发生：核数探测正确 ≠ 有并行收益，
+    // 如果这里 avgShards 一直是 1，说明热路径压根没走分片（Vulkan 后端
+    // 自己光栅化，不经过软件分片），那"多核加速不明显"就有据可查。
+    {
+        static std::atomic<uint64_t> calls{0}, shardSum{0}, maxShards{0};
+        const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        shardSum.fetch_add((uint64_t)numThreads, std::memory_order_relaxed);
+        uint64_t prev = maxShards.load(std::memory_order_relaxed);
+        while ((uint64_t)numThreads > prev &&
+               !maxShards.compare_exchange_weak(prev, (uint64_t)numThreads,
+                                                std::memory_order_relaxed)) {
+        }
+        if (n % 240 == 0) {
+            SDL_Log("[TASK] calls=%llu avgShards=%.2f maxShards=%llu",
+                    (unsigned long long)n, (double)shardSum.load() / (double)n,
+                    (unsigned long long)maxShards.load());
+        }
+    }
+#endif
     if (numThreads <= 1)
     {
         func(0);

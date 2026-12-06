@@ -17,26 +17,32 @@
 #endif
 
 #include <cstdio>
+#include <chrono>
 
 //---------------------------------------------------------------------------
 #ifdef _KRKRSDL3_SWITCH
 // SDL3 的 Switch 后端没有实现 sysctlbyname("hw.ncpu")，SDL_GetNumLogicalCPUCores()
 // 探不到值时会兜底返回 1（连 SDL_GetSystemRAM() 也返回 0），于是引擎误以为
-// 只有单核。这里直接向内核要本进程允许使用的 CPU 核掩码。
+// 只有单核。
+//
+// 可用核数不写死，直接问内核要本进程的核掩码（实现见 switch_core.cpp 的
+// SwitchAvailableCoreCount）。这个掩码会随启动方式变化：
+//   hbmenu(applet) = 3 核、Sphaira 应用模式 = 4 核、后继机型更多，
+// 所以这里带一个短 TTL 缓存：既避免热路径里频繁进内核，又能在运行中
+// 跟随模式变化重新探测。
+extern "C" int SwitchAvailableCoreCount(u64* out_mask);
+
 static tjs_int TVPSwitchProcessorNum()
 {
     static tjs_int num = 0;
+    static std::chrono::steady_clock::time_point last_check;
+    const auto now = std::chrono::steady_clock::now();
+    if (num > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_check).count() < 2000)
+        return num;
+    last_check = now;
+    num = (tjs_int)SwitchAvailableCoreCount(nullptr);
     if (num <= 0)
-    {
-        u64 mask = 0;
-        if (R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
-        {
-            for (; mask; mask >>= 1)
-                num += (tjs_int)(mask & 1u);
-        }
-        if (num <= 0)
-            num = 1;
-    }
+        num = 1;
     return num;
 }
 
@@ -290,12 +296,24 @@ tjs_uint32 TVPGetCPUType()
 
 tjs_int TVPGetProcessorNum(void)
 {
+#ifdef _KRKRSDL3_SWITCH
+    // Switch 不做一次性钉死：核掩码随启动方式（hbmenu / Sphaira 应用模式）
+    // 和机型（后继机型核数更多）变化，交给 TVPSwitchProcessorNum 的 TTL
+    // 缓存去重新探测；这里只在数值变化时补一条日志。
+    static tjs_int logged = 0;
+    const tjs_int n = TVPSwitchProcessorNum();
+    if (n != logged)
+    {
+        logged = n;
+        tjs_char tmp[34];
+        TVPAddLog(ttstr(TJS_N("Detected CPU core(s): ")) + TJS_tTVInt_to_str(n, tmp));
+    }
+    return n;
+#else
     static tjs_int processor_num = 0;
     if (!processor_num)
     {
-#ifdef _KRKRSDL3_SWITCH
-        processor_num = TVPSwitchProcessorNum();
-#elif defined(_KRKRSDL3_OHOS)
+#ifdef _KRKRSDL3_OHOS
         processor_num = (tjs_int)sysconf(_SC_NPROCESSORS_ONLN);
 #else
         processor_num = SDL_GetNumLogicalCPUCores();
@@ -304,5 +322,6 @@ tjs_int TVPGetProcessorNum(void)
         TVPAddLog(ttstr(TJS_N("Detected CPU core(s): ")) + TJS_tTVInt_to_str(processor_num, tmp));
     }
     return processor_num;
+#endif
 }
 //---------------------------------------------------------------------------
