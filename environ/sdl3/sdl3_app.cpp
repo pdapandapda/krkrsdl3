@@ -4,6 +4,7 @@
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_render.h>
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_timer.h>
 
@@ -12,6 +13,7 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <mutex>
 
 #ifdef _KRKRSDL3_SWITCH
 #include <switch.h>
@@ -349,8 +351,64 @@ static void openAllConnectedGamepads() {
 // FPS 叠加层开关：选择器设置页写入 ini，启动时在这里应用（游戏内 Y 键仍可临时切换）
 bool g_showFpsOverlay = true;
 
+#ifdef _KRKRSDL3_SWITCH
+// 把 SDL 日志同时写一份到 sdmc:/krkrsdl3.log。
+// 从 hbmenu 启动时没有 nxlink 控制台，出问题只能看到"黑一下就退回主界面"，
+// 多了这个文件至少能事后取出启动阶段的 [ARGS]/[LAUNCHER] 记录。
+static void SwitchFileLog(void* userdata, int /*category*/, SDL_LogPriority priority,
+                          const char* message)
+{
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const char* tag = "INFO";
+    switch (priority)
+    {
+        case SDL_LOG_PRIORITY_VERBOSE:
+            tag = "VERB";
+            break;
+        case SDL_LOG_PRIORITY_DEBUG:
+            tag = "DEBUG";
+            break;
+        case SDL_LOG_PRIORITY_WARN:
+            tag = "WARN";
+            break;
+        case SDL_LOG_PRIORITY_ERROR:
+            tag = "ERROR";
+            break;
+        case SDL_LOG_PRIORITY_CRITICAL:
+            tag = "CRIT";
+            break;
+        default:
+            break;
+    }
+
+    if (FILE* fp = static_cast<FILE*>(userdata))
+    {
+        std::fprintf(fp, "[%s] %s\n", tag, message);
+        std::fflush(fp);
+    }
+    std::fprintf(stderr, "%s\n", message);
+    std::fflush(stderr);
+}
+
+static void InitSwitchFileLog()
+{
+    static FILE* logFile = nullptr;
+    if (logFile)
+        return;
+    logFile = std::fopen("sdmc:/krkrsdl3.log", "w");
+    if (logFile)
+        SDL_SetLogOutputFunction(SwitchFileLog, logFile);
+}
+#endif
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
+#ifdef _KRKRSDL3_SWITCH
+    InitSwitchFileLog();
+#endif
+
     krkrsdl3::TVPAutoTestSetup();
     if (krkrsdl3::TVPAutoTestSilent())
         SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
@@ -388,7 +446,39 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
             cfg.renderer.c_str(), (int)cfg.show_fps, cfg.last_target.c_str());
 #endif
 
-    if (argc < 2 || !argv || !argv[1] || argv[1][0] == '\0')
+    // 先把参数原样打出来：不同加载器（hbmenu / Sphaira / kaiHEN）传给 NRO 的
+    // argv 并不一样，有的会把 NRO 自身路径当成 argv[1] 塞进来。
+    for (int i = 0; i < argc && i < 4; ++i)
+        SDL_Log("[ARGS] argv[%d]=%s", i, (argv && argv[i]) ? argv[i] : "(null)");
+
+    // 指回自己的参数（.nro）不算游戏路径，否则会跳过选择器去加载 NRO 本身，
+    // 表现就是「直接加载、没有前端」。
+    auto is_self_nro = [](const char* path) {
+        if (!path)
+            return true;
+        const size_t len = SDL_strlen(path);
+        if (len < 4)
+            return false;
+        return SDL_strcasecmp(path + len - 4, ".nro") == 0;
+    };
+
+    const bool has_target_arg = (argc >= 2 && argv && argv[1] && argv[1][0] != '\0' &&
+                                 !is_self_nro(argv[1]));
+
+    // 参数存在但路径不存在（加载器给了个占位串、或 SD 卡上文件被挪走）时，
+    // 与其直接报 "Cannot find storage" 就退出，不如退回选择器让人重选。
+    bool target_arg_ok = has_target_arg;
+    if (has_target_arg)
+    {
+        SDL_PathInfo info{};
+        if (!SDL_GetPathInfo(argv[1], &info))
+        {
+            SDL_Log("[ARGS] target '%s' not found -> fall back to the launcher", argv[1]);
+            target_arg_ok = false;
+        }
+    }
+
+    if (!target_arg_ok)
     {
         bool resolved = false;
 #ifdef _KRKRSDL3_SWITCH
