@@ -14,6 +14,8 @@ extern "C"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 #include "Platform.h"
@@ -33,6 +35,20 @@ namespace krkrsdl3
 
 namespace
 {
+
+// 影片打开/解码参数的诊断输出。
+// ffmpeg 8（Switch 2 的 portlibs）对"没有解析出尺寸/采样率"的流比 6/7 严格，
+// 出问题时报文只有 mpeg1video / swresample 的几行断言，看不出上游给了什么。
+// 这里把容器探测结果与送进解码器的参数原样打出来（stderr 走 nxlink 控制台）。
+void MovieTrace(const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    std::fputs("[MOVIE] ", stderr);
+    std::vfprintf(stderr, fmt, args);
+    std::fputc('\n', stderr);
+    va_end(args);
+}
 
 constexpr int kIOBufferSize = 4096;
 
@@ -216,6 +232,11 @@ void BuildStream(AVStream* avStream, bool matroska, tTVPMovieStream& out)
         out.bitrate = params->bit_rate;
         out.blockAlign = params->block_align;
     }
+
+    MovieTrace("stream #%d kind=%d codec=%s w=%d h=%d fps=%d/%d sr=%d ch=%d align=%d extradata=%d tb=%d/%d",
+               out.id, static_cast<int>(out.kind), out.codec.c_str(), out.width, out.height,
+               out.fpsNumerator, out.fpsDenominator, out.sampleRate, out.channels, out.blockAlign,
+               static_cast<int>(out.extradata.size()), out.timeBaseNumerator, out.timeBaseDenominator);
 }
 
 //---------------------------------------------------------------------------
@@ -388,6 +409,17 @@ bool tTVPMovieFFmpegDemuxer::Open(tTVPMovieIO* io)
         Dispose();
         return false;
     }
+
+    MovieTrace("demux ok: format=%s streams=%u duration=%lld", inputFormat->name ? inputFormat->name : "?",
+               format_->nb_streams, static_cast<long long>(format_->duration));
+
+    // 头文件版本 vs 运行时库版本：两者不一致说明 include 路径挑错了 portlibs，
+    // 结构体会错位（曾在 Switch 2 上踩过：ffmpeg 6 头 + ffmpeg 8 库）。
+    MovieTrace("lib: avformat hdr=%d.%d.%d lib=%d.%d.%d  avcodec hdr=%d lib=%d",
+               LIBAVFORMAT_VERSION_MAJOR, LIBAVFORMAT_VERSION_MINOR, LIBAVFORMAT_VERSION_MICRO,
+               AV_VERSION_MAJOR(avformat_version()), AV_VERSION_MINOR(avformat_version()),
+               AV_VERSION_MICRO(avformat_version()), LIBAVCODEC_VERSION_MAJOR,
+               AV_VERSION_MAJOR(avcodec_version()));
 
     // 允许非阻塞读取，避免无网络流时卡死在 av_read_frame 里。
     format_->flags |= AVFMT_FLAG_NONBLOCK;
@@ -577,12 +609,18 @@ bool tTVPMovieFFmpegVideoDecoder::Open(const tTVPMovieStream& stream)
         return false;
 
     context_->codec_type = AVMEDIA_TYPE_VIDEO;
+    context_->width = stream.width;
+    context_->height = stream.height;
     context_->coded_width = stream.width;
     context_->coded_height = stream.height;
     context_->codec_tag = stream.codecTag;
     context_->workaround_bugs = FF_BUG_AUTODETECT;
     // 并行度由模块统一决定：wasm 上必须是 1。
     context_->thread_count = TVPMovieThreadBudget();
+
+    MovieTrace("video open: codec=%s stream=%dx%d extradata=%d threads=%d",
+               stream.codec.c_str(), stream.width, stream.height,
+               static_cast<int>(stream.extradata.size()), context_->thread_count);
 
     if (!stream.extradata.empty())
     {
@@ -612,6 +650,10 @@ bool tTVPMovieFFmpegVideoDecoder::Open(const tTVPMovieStream& stream)
 
     if (stream.timeBaseDenominator > 0)
         timeBase_ = AVRational{stream.timeBaseNumerator, stream.timeBaseDenominator};
+
+    MovieTrace("video opened: ctx=%dx%d coded=%dx%d pixfmt=%d b_frames=%d",
+               context_->width, context_->height, context_->coded_width, context_->coded_height,
+               static_cast<int>(context_->pix_fmt), context_->has_b_frames);
 
     return true;
 }
@@ -661,6 +703,14 @@ bool tTVPMovieFFmpegVideoDecoder::Receive(tTVPMovieFrame& frame)
     const int result = avcodec_receive_frame(context_, picture_);
     if (result < 0)
         return false;
+
+    static int loggedVideoFrames = 0;
+    if (loggedVideoFrames < 3)
+    {
+        ++loggedVideoFrames;
+        MovieTrace("vframe #%d: %dx%d fmt=%d", loggedVideoFrames, picture_->width, picture_->height,
+                   static_cast<int>(picture_->format));
+    }
 
     frame.kind = tTVPMovieFrame::tKind::Video;
     frame.format = FromAVPixelFormatOrDefault(picture_->format);
@@ -814,6 +864,13 @@ bool tTVPMovieFFmpegAudioDecoder::Open(const tTVPMovieStream& stream)
     outputRate_ = stream.sampleRate > 0 ? stream.sampleRate : 44100;
     outputChannels_ = stream.channels > 0 ? stream.channels : 2;
 
+    MovieTrace("audio open: codec=%s stream sr=%d ch=%d align=%d extradata=%d -> ctx sr=%d ch=%d fmt=%d "
+               "out sr=%d ch=%d",
+               stream.codec.c_str(), stream.sampleRate, stream.channels, stream.blockAlign,
+               static_cast<int>(stream.extradata.size()), context_->sample_rate,
+               context_->ch_layout.nb_channels, static_cast<int>(context_->sample_fmt),
+               outputRate_, outputChannels_);
+
     return true;
 }
 
@@ -845,6 +902,10 @@ bool tTVPMovieFFmpegAudioDecoder::EnsureResampler()
     av_channel_layout_default(&outputLayout, outputChannels_);
 
     const int inputRate = picture_->sample_rate > 0 ? picture_->sample_rate : outputRate_;
+
+    MovieTrace("resampler: in sr=%d ch=%d fmt=%d  out sr=%d ch=%d", inputRate,
+               inputLayout.nb_channels, static_cast<int>(picture_->format), outputRate_,
+               outputChannels_);
 
     const int result =
         swr_alloc_set_opts2(&resampler_, &outputLayout, AV_SAMPLE_FMT_S16, outputRate_,

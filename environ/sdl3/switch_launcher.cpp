@@ -327,9 +327,34 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
         return false;
     }
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(win, nullptr);
+    // Switch 2（libounce + OunceVK-GL）上 SDL 的默认驱动选择可能失败：
+    // SDL3 的 Switch 视频驱动直接对 NWindow 做 EGL 建面，libounce 那边不一定
+    // 认同一套原生窗口类型。这里把可用的驱动全列出来，再逐个显式尝试，
+    // 失败原因逐条打进日志 —— 否则只有一句 "Couldn't find matching render driver"，
+    // 什么也判断不了。
+    SDL_Renderer* renderer = nullptr;
+    {
+        const int driver_count = SDL_GetNumRenderDrivers();
+        for (int i = 0; i < driver_count; ++i)
+            SDL_Log("[LAUNCHER] render driver[%d]=%s", i, SDL_GetRenderDriver(i));
+
+        // 先确保 EGL 已加载（Switch 1 上这一步必须在建 GL 上下文之前）
+        if (!SDL_GL_LoadLibrary(nullptr))
+            SDL_Log("[LAUNCHER] SDL_GL_LoadLibrary failed: %s", SDL_GetError());
+        else
+            SDL_Log("[LAUNCHER] SDL_GL_LoadLibrary ok");
+
+        static const char* kRendererCandidates[] = {nullptr, "opengles2", "opengl", "gpu", "software"};
+        for (const char* name : kRendererCandidates) {
+            renderer = SDL_CreateRenderer(win, name);
+            SDL_Log("[LAUNCHER] SDL_CreateRenderer(%s) -> %s", name ? name : "auto",
+                    renderer ? "OK" : SDL_GetError());
+            if (renderer)
+                break;
+        }
+    }
     if (!renderer) {
-        SDL_Log("[LAUNCHER] SDL_CreateRenderer failed: %s", SDL_GetError());
+        SDL_Log("[LAUNCHER] no usable SDL render driver, giving up");
         SDL_DestroyWindow(win);
         TTF_Quit();
         return false;
