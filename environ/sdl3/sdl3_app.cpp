@@ -30,6 +30,7 @@ static void StopPresentThread();
 #include "Platform.h"
 #include "PlatformFile.h"
 #include "PlatformAutoTest.h"
+#include "PlatformView.h"
 #include "WindowManager.h"
 #include "TVPSettings.h"
 #include "TVPCompositor.h"
@@ -351,10 +352,46 @@ static void openAllConnectedGamepads() {
 // FPS 叠加层开关：选择器设置页写入 ini，启动时在这里应用（游戏内 Y 键仍可临时切换）
 bool g_showFpsOverlay = true;
 
+// 诊断日志开关（ini: perf=1）：输出 [perf] 每帧耗时分解 + Vulkan 端 [vkprof]
+bool g_perfLogEnabled = false;
+
+// 实际游戏帧统计。
+// 独立呈现线程只按 60Hz 重复送同一帧，用"overlay 画了多少次"算 FPS 会永远是 60；
+// 这里改成由 TVPNotifyGameFrame()（游戏每送显一帧调用一次）累加，
+// overlay 每 500ms 取一次差值换算成帧率。
+std::atomic<int> g_gameFrameCount{0};
+Uint64 g_fpsLastTickMs = 0;
+int g_currentFpsTenths = 0; // 单位 0.1fps
+
+void TVPNotifyGameFrame()
+{
+    g_gameFrameCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 供呈现线程的诊断日志使用
+static float TVPCurrentFpsValue()
+{
+    return static_cast<float>(g_currentFpsTenths) / 10.0f;
+}
+
 #ifdef _KRKRSDL3_SWITCH
 // 把 SDL 日志同时写一份到 sdmc:/krkrsdl3.log。
 // 从 hbmenu 启动时没有 nxlink 控制台，出问题只能看到"黑一下就退回主界面"，
 // 多了这个文件至少能事后取出启动阶段的 [ARGS]/[LAUNCHER] 记录。
+//
+// 性能注意：SD 卡上每行 fflush 是毫秒级的。插件注册那一段（几千行 RegistItem）
+// 和 KAGParser 每条命令一行的 trace，一次启动就能打出上千行——逐行落盘实测把
+// 单个逻辑帧拖到 19 秒（[perf] max=18989ms），转场时每帧几条命令也会把帧率压到
+// 十几 fps。这里改成 64KB 全缓冲 + 每秒最多落盘一次，崩溃最多丢最后一秒日志。
+static FILE* g_switchLogFile = nullptr;
+static Uint64 g_switchLogLastFlush = 0;
+
+static void SwitchLogFlush()
+{
+    if (g_switchLogFile)
+        std::fflush(g_switchLogFile);
+}
+
 static void SwitchFileLog(void* userdata, int /*category*/, SDL_LogPriority priority,
                           const char* message)
 {
@@ -386,7 +423,12 @@ static void SwitchFileLog(void* userdata, int /*category*/, SDL_LogPriority prio
     if (FILE* fp = static_cast<FILE*>(userdata))
     {
         std::fprintf(fp, "[%s] %s\n", tag, message);
-        std::fflush(fp);
+        const Uint64 now = SDL_GetTicks();
+        if (now - g_switchLogLastFlush >= 1000)
+        {
+            g_switchLogLastFlush = now;
+            std::fflush(fp);
+        }
     }
     std::fprintf(stderr, "%s\n", message);
     std::fflush(stderr);
@@ -394,19 +436,28 @@ static void SwitchFileLog(void* userdata, int /*category*/, SDL_LogPriority prio
 
 static void InitSwitchFileLog()
 {
-    static FILE* logFile = nullptr;
-    if (logFile)
+    if (g_switchLogFile)
         return;
-    logFile = std::fopen("sdmc:/krkrsdl3.log", "w");
-    if (logFile)
-        SDL_SetLogOutputFunction(SwitchFileLog, logFile);
+    g_switchLogFile = std::fopen("sdmc:/krkrsdl3.log", "w");
+    if (g_switchLogFile)
+    {
+        static char logBuf[64 * 1024];
+        std::setvbuf(g_switchLogFile, logBuf, _IOFBF, sizeof(logBuf));
+        g_switchLogLastFlush = SDL_GetTicks();
+        SDL_SetLogOutputFunction(SwitchFileLog, g_switchLogFile);
+    }
 }
 #endif
 
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
 #ifdef _KRKRSDL3_SWITCH
-    InitSwitchFileLog();
+    // 日志文件默认关闭：SD 卡写入很贵（实测逐行落盘能把一个逻辑帧拖到十几秒，
+    // 改为缓冲后每帧仍有固定开销），而正常游玩根本不需要它。
+    // 只有 ini 里写了 logfile=1 才落盘 —— 排查"从 hbmenu 启动黑一下就退回主界面"
+    // 这类没有 nxlink 控制台的问题时再临时打开。
+    if (krkrsdl3::LoadSwitchConfig().logfile)
+        InitSwitchFileLog();
 #endif
 
     krkrsdl3::TVPAutoTestSetup();
@@ -442,8 +493,14 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     // 路径与渲染后端在选择器分支里再消费。
     krkrsdl3::SwitchConfig cfg = krkrsdl3::LoadSwitchConfig();
     g_showFpsOverlay = cfg.show_fps;
-    SDL_Log("[CONFIG] renderer=%s fps=%d last_target=%s",
-            cfg.renderer.c_str(), (int)cfg.show_fps, cfg.last_target.c_str());
+    g_perfLogEnabled = cfg.perf;
+    // perf=1：打开 Vulkan 后端的阶段耗时日志（它读的是环境变量，Switch 上
+    // 没有 shell，只能在这里按 ini 注入）。必须在后端初始化之前设置。
+    if (cfg.perf)
+        setenv("KRKR_VK_PROF", "1", 1);
+    SDL_Log("[CONFIG] renderer=%s fps=%d perf=%d logfile=%d last_target=%s",
+            cfg.renderer.c_str(), (int)cfg.show_fps, (int)cfg.perf, (int)cfg.logfile,
+            cfg.last_target.c_str());
 #endif
 
     // 先把参数原样打出来：不同加载器（hbmenu / Sphaira / kaiHEN）传给 NRO 的
@@ -1934,9 +1991,9 @@ static void PresentThreadMain()
             maxMs = costMs;
         if (++frames >= 300)
         {
-            SDL_Log("[PRESENT] frame avg=%llums max=%llums over %d  cursor=(%.3f,%.3f)",
+            SDL_Log("[PRESENT] frame avg=%llums max=%llums over %d  cursor=(%.3f,%.3f)  gamefps=%.1f",
                     (unsigned long long)(accMs / 300), (unsigned long long)maxMs, frames,
-                    (double)g_stickCursorX, (double)g_stickCursorY);
+                    (double)g_stickCursorX, (double)g_stickCursorY, (double)TVPCurrentFpsValue());
             accMs = maxMs = 0;
             frames = 0;
         }
@@ -2011,6 +2068,37 @@ SDL_AppResult SDL_AppIterate(void* appstate)
         return SDL_APP_SUCCESS;
 #ifdef _KRKRSDL3_SWITCH
     const uint64_t profT1 = SDL_GetPerformanceCounter();
+    // [perf] 逻辑帧分解（ini 里 perf=1 时生效，每 120 个逻辑帧一行）：
+    //   update = LayerManager 把各层合成到 DrawBuffer（CPU 混合，TVPGL）
+    //   show   = DrawBuffer 上传成合成器贴图 + 送显（Vulkan 后端里含 GPU 等待）
+    //   other  = 脚本执行、事件派发、资源加载、图片解码
+    // 三个数一分开就能判断卡顿到底在脚本、在 CPU 合成、还是在上传/同步。
+    // 每帧都要取走（否则关闭诊断时引擎侧的累计值会一直涨）；只有 perf=1 才打印。
+    double perfUpd = 0, perfShow = 0;
+    TVPGetDrawDeviceFrameCosts(&perfUpd, &perfShow);
+    if (g_perfLogEnabled)
+    {
+        static double perfLogic = 0, perfLogicMax = 0, perfUpdate = 0, perfShowSum = 0;
+        static int perfFrames = 0;
+        const double pf = 1000.0 / (double)SDL_GetPerformanceFrequency();
+        const double logic = (double)(profT1 - profT0) * pf;
+        perfLogic += logic;
+        perfUpdate += perfUpd;
+        perfShowSum += perfShow;
+        if (logic > perfLogicMax)
+            perfLogicMax = logic;
+        if (++perfFrames >= 120)
+        {
+            const double n = (double)perfFrames;
+            const double other = perfLogic - perfUpdate - perfShowSum;
+            SDL_Log("[perf] logic=%.1fms(max %.1f) update=%.1f show=%.1f other=%.1f "
+                    "(other %.0f%% = script/load)",
+                    perfLogic / n, perfLogicMax, perfUpdate / n, perfShowSum / n, other / n,
+                    perfLogic > 0 ? 100.0 * other / perfLogic : 0.0);
+            perfLogic = perfLogicMax = perfUpdate = perfShowSum = 0;
+            perfFrames = 0;
+        }
+    }
     // 独立呈现线程已启动：本函数只推进逻辑，呈现与光标交给该线程，
     // 逻辑帧长不再被 vkWaitForFences / vkAcquireNextImageKHR 的 vsync 等待拉长。
     if (g_presentThreadStarted)
@@ -2120,6 +2208,9 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         SDL_Vulkan_UnloadLibrary();
 #endif
     SDL_Log("KRKRSDL3 quit successfully!");
+#ifdef _KRKRSDL3_SWITCH
+    SwitchLogFlush();
+#endif
     SDL_Quit();
     TVPClearAllArguments();
 }
@@ -2408,9 +2499,6 @@ void TVPRenderPresentBackend()
 }
 
 namespace {
-Uint64 g_fpsLastTickMs = 0;
-int g_fpsFrameCount = 0;
-int g_currentFpsTenths = 0;
 
 inline void drawFpsRect(int x, int y, int w, int h, int winH, float r, float g, float b, float a) {
     if (w <= 0 || h <= 0) return;
@@ -2445,12 +2533,12 @@ inline void drawFpsDigit(int digit, int x, int y, int w, int h, int t, int winH)
 inline void updateAndRenderFpsOverlay() {
     Uint64 now = SDL_GetTicks();
     if (g_fpsLastTickMs == 0) g_fpsLastTickMs = now;
-    g_fpsFrameCount++;
     Uint64 elapsed = now - g_fpsLastTickMs;
     if (elapsed >= 500) {
-        g_currentFpsTenths = static_cast<int>((g_fpsFrameCount * 10000ULL + elapsed / 2) / elapsed);
+        // 这 500ms 里游戏实际送显了多少帧（不是呈现线程转了多少圈）
+        const int frames = g_gameFrameCount.exchange(0, std::memory_order_relaxed);
+        g_currentFpsTenths = static_cast<int>((frames * 10000ULL + elapsed / 2) / elapsed);
         if (g_currentFpsTenths > 9999) g_currentFpsTenths = 9999;
-        g_fpsFrameCount = 0;
         g_fpsLastTickMs = now;
     }
 

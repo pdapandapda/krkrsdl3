@@ -17,6 +17,14 @@ struct SwitchConfig {
     std::string last_target;
     // FPS 叠加层开关（游戏内 Y 键仍可临时切换，不会写回这里）
     bool show_fps = true;
+    // 诊断：perf=1 时每 120 个逻辑帧输出一行 [perf]，并按帧分解
+    // 合成(Update)/上传(Show)/其余(脚本·事件·加载) 的耗时；同时打开 Vulkan 后端的
+    // [vkprof] 阶段日志（等价于 KRKR_VK_PROF=1）。平时保持关闭，排查卡顿时再开。
+    bool perf = false;
+    // 是否把日志镜像到 sdmc:/krkrsdl3.log。
+    // 默认关闭：SD 卡写入很贵（逐行落盘一度把单个逻辑帧拖到 19 秒），而正常游玩
+    // 不需要这个文件。排查从 hbmenu 启动就黑屏/闪退、又没有 nxlink 控制台时再打开。
+    bool logfile = false;
 };
 
 SwitchConfig LoadSwitchConfig();

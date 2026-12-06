@@ -163,6 +163,15 @@ class tTVPXP3ArchiveStream : public tTJSBinaryStream
 
     tTVPSegmentData* SegmentData; // uncompressed segment data
 
+    // 顺序预读缓冲（仅未压缩段）。
+    // TLG 之类的解码器是按行（几百字节）读的，一次 Read 就是一次 SD 请求，
+    // 实测 1MB 的 .tlg 读掉 230ms（≈4.5MB/s）。这里攒 64KB 一次读进来，
+    // 把上千次小请求合并成十几次；缓冲以绝对 offset 为基准，任何 Seek/换段都作废。
+    std::vector<tjs_uint8> ReadAheadBuf;
+    tjs_uint64 ReadAheadBase = 0;
+    tjs_uint ReadAheadLen = 0;
+    void InvalidateReadAhead() { ReadAheadLen = 0; }
+
     bool SegmentOpened;
     tTJSVariant FilterContext;
 

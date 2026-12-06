@@ -616,6 +616,19 @@ void TVPAfterSystemInit()
     if (TVPGraphicCacheSystemLimit >= 512 * 1024 * 1024)
         TVPGraphicCacheSystemLimit = 512 * 1024 * 1024;
 
+    // 图形缓存默认打开（最多 128MB）。
+    // 这个缓存是 System.touchImages 后台预加载的落地处：缓存关着的时候，
+    // 异步加载线程把图解码完只会直接丢掉，之后 [image storage=...] 仍然从 xp3
+    // 重新读 + 重新解码（Switch 上实测单张 130~300ms）。游戏自己调用
+    // System.setGraphicCacheLimit() 的话会覆盖这里。
+    {
+        tjs_uint64 deflimit = 128ull * 1024 * 1024;
+        if (TVPGraphicCacheSystemLimit < deflimit)
+            deflimit = TVPGraphicCacheSystemLimit;
+        if (deflimit)
+            TVPSetGraphicCacheLimit(deflimit);
+    }
+
     if (TVPTotalPhysMemory <= 64 * 1024 * 1024)
         TVPSetFontCacheForLowMem();
 

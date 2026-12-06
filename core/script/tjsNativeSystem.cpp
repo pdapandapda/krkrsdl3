@@ -168,6 +168,15 @@ tTJSNC_System::tTJSNC_System() : inherited(TJS_N("System"))
         if (numparams < 1)
             return TJS_E_BADPARAMCOUNT;
 
+#ifdef _KRKRSDL3_SWITCH
+        // Switch：暂时按空操作处理。
+        // 原生实现会把每个没命中缓存的图丢给 tTVPAsyncImageLoader 后台线程，
+        // 而 KAG 的 cash_init.ks 一次就 touch 两百多张立绘——实测进程会在这一行
+        // 之后直接死掉（没有异常输出），游戏自带的兼容 patch 里也是这么跳过的。
+        // 图形缓存在 TVPSystem.cpp 里已默认打开，重复加载同一张图会命中缓存。
+        return TJS_S_OK;
+#endif
+
         std::vector<ttstr> storages;
         tTJSVariantClosure array = param[0]->AsObjectClosureNoAddRef();
 

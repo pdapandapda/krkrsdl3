@@ -46,6 +46,10 @@ SwitchConfig LoadSwitchConfig()
             cfg.last_target = val;
         else if (key == "fps")
             cfg.show_fps = !(val == "0" || val == "off" || val == "false" || val == "no");
+        else if (key == "perf")
+            cfg.perf = !(val == "0" || val == "off" || val == "false" || val == "no");
+        else if (key == "logfile")
+            cfg.logfile = !(val == "0" || val == "off" || val == "false" || val == "no");
     }
     std::fclose(fp);
     return cfg;
@@ -58,8 +62,12 @@ void SaveSwitchConfig(const SwitchConfig& cfg)
         return;
     std::fprintf(fp, "# krkrsdl3 - 内置选择器写出的配置\n");
     std::fprintf(fp, "# renderer: auto / vulkan / opengl / software\n");
+    std::fprintf(fp, "# perf=1: 输出 [perf]/[vkprof] 每帧耗时分解（排查卡顿用，平时保持 0）\n");
+    std::fprintf(fp, "# logfile=1: 把日志镜像到 sdmc:/krkrsdl3.log（排查启动闪退用，平时保持 0）\n");
     std::fprintf(fp, "renderer=%s\n", cfg.renderer.empty() ? "auto" : cfg.renderer.c_str());
     std::fprintf(fp, "fps=%d\n", cfg.show_fps ? 1 : 0);
+    std::fprintf(fp, "perf=%d\n", cfg.perf ? 1 : 0);
+    std::fprintf(fp, "logfile=%d\n", cfg.logfile ? 1 : 0);
     std::fprintf(fp, "last_target=%s\n", cfg.last_target.c_str());
     std::fclose(fp);
 }

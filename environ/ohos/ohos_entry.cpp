@@ -457,6 +457,11 @@ void TVPDrawPlatformOverlay()
 {
 }
 
+// 游戏帧计数（FPS 叠加层用）：OHOS 没有覆盖层，空实现
+void TVPNotifyGameFrame()
+{
+}
+
 // GL 上下文切换：OHOS 单线程渲染，上下文始终在主线程 current，空实现
 bool TVPEnsureGLContextCurrent()
 {

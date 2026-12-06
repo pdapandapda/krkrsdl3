@@ -12,6 +12,7 @@
 #include "tjsCommHead.h"
 
 #include <algorithm>
+#include <chrono>
 #include "TVPWindow.h"
 #include "WindowManager.h"
 #include "TVPMsg.h"
@@ -641,6 +642,10 @@ void TVPWindow::PresentTexture(void* texture, tjs_int w, tjs_int h)
     if (!backend)
         return;
 
+    // 这里是"游戏产出一帧"的唯一入口（各后端都走），FPS 统计记在这里。
+    // 独立呈现线程按 60Hz 重复送同一帧，不能作为帧率来源。
+    TVPNotifyGameFrame();
+
     // 测试宿主截屏（tests/autotest.md）：只认首窗口送显的合成内容帧，
     // 各后端都由 LockTexture 统一取像素。
     if (krkrsdl3::TVPAutoTestActive() && TVPIsFirstWindow(this))
@@ -1043,15 +1048,41 @@ void TVPWindow::NotifySrcResize()
     }
 }
 //---------------------------------------------------------------------------
+//---------------------------------------------------------------------------
+// 每帧耗时分解（诊断用，宿主读走后清零）
+//
+// Update() 是 LayerManager 把各层合成进 DrawBuffer（CPU 混合，TVPGL），
+// Show() 是把 DrawBuffer 上传成 compositor 贴图并送显。两者之外的逻辑帧时间
+// 就是脚本/事件/加载。用这三个数就能判断"慢在脚本、慢在 CPU 混合、还是慢在上传"。
+//---------------------------------------------------------------------------
+static double TVPDrawUpdateMs = 0.0;
+static double TVPDrawShowMs = 0.0;
+
+void TVPGetDrawDeviceFrameCosts(double* updateMs, double* showMs)
+{
+    if (updateMs)
+        *updateMs = TVPDrawUpdateMs;
+    if (showMs)
+        *showMs = TVPDrawShowMs;
+    TVPDrawUpdateMs = 0.0;
+    TVPDrawShowMs = 0.0;
+}
+//---------------------------------------------------------------------------
 void TVPWindow::UpdateContent()
 {
     if (DrawDevice)
     {
         // is called from event dispatcher
+        const auto t0 = std::chrono::steady_clock::now();
         DrawDevice->Update();
+        const auto t1 = std::chrono::steady_clock::now();
 
         if (!WaitVSync)
             DrawDevice->Show();
+        const auto t2 = std::chrono::steady_clock::now();
+
+        TVPDrawUpdateMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        TVPDrawShowMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
 
         EndUpdate();
     }

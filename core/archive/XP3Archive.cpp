@@ -21,6 +21,14 @@
 #include "PlatformMutex.h"
 
 #include <zlib.h>
+#include <chrono>
+
+//---------------------------------------------------------------------------
+// 诊断：存储读取耗时累计（供 [LOAD] 日志把"读盘"和"解码"分开）
+// 只做累加，本身不产生日志；宿主在加载一张图前后取差值。
+//---------------------------------------------------------------------------
+double TVPStorageReadMs = 0;
+tjs_uint64 TVPStorageReadBytes = 0;
 
 //---------------------------------------------------------------------------
 // archive filter related
@@ -809,6 +817,7 @@ void tTVPXP3ArchiveStream::SeekToPosition(tjs_uint64 pos)
     SegmentPos = pos - CurSegment->Offset;
     SegmentRemain = CurSegment->OrgSize - SegmentPos;
     CurPos = pos;
+    InvalidateReadAhead();
 }
 //---------------------------------------------------------------------------
 bool tTVPXP3ArchiveStream::OpenNextSegment()
@@ -822,6 +831,7 @@ bool tTVPXP3ArchiveStream::OpenNextSegment()
     SegmentPos = 0;
     SegmentRemain = CurSegment->OrgSize;
     CurPos = CurSegment->Offset;
+    InvalidateReadAhead();
     EnsureSegment();
     return true;
 }
@@ -860,6 +870,7 @@ tjs_uint64 tTVPXP3ArchiveStream::Seek(tjs_int64 offset, tjs_int whence)
 //---------------------------------------------------------------------------
 tjs_uint tTVPXP3ArchiveStream::Read(void* buffer, tjs_uint read_size)
 {
+    const auto _t0 = std::chrono::steady_clock::now();
     EnsureSegment();
 
     tjs_uint write_size = 0;
@@ -882,8 +893,41 @@ tjs_uint tTVPXP3ArchiveStream::Read(void* buffer, tjs_uint read_size)
         }
         else
         {
-            // read directly from stream
-            Stream->ReadBuffer((tjs_uint8*)buffer + write_size, one_size);
+            // 未压缩段：走 64KB 顺序预读（见 XP3Archive.h 里的说明）。
+            // 注意段里有两个 offset：Start 是在归档文件里的位置，Offset 是解压后
+            // 逻辑流里的位置——这里要的是 Start（和 EnsureSegment 里的 SetPosition 一致）。
+            constexpr tjs_uint kReadAheadSize = 64 * 1024;
+            const tjs_uint64 absPos = CurSegment->Start + SegmentPos;
+            bool served = false;
+            if (one_size < kReadAheadSize)
+            {
+                if (ReadAheadLen == 0 || absPos < ReadAheadBase ||
+                    absPos + one_size > ReadAheadBase + (tjs_uint64)ReadAheadLen)
+                {
+                    if (ReadAheadBuf.empty())
+                        ReadAheadBuf.resize(kReadAheadSize);
+                    tjs_uint want = kReadAheadSize;
+                    if ((tjs_uint64)want > SegmentRemain)
+                        want = (tjs_uint)SegmentRemain;
+                    Stream->SetPosition(absPos);
+                    ReadAheadBase = absPos;
+                    ReadAheadLen = Stream->Read((tjs_uint8*)ReadAheadBuf.data(), want);
+                }
+                if (ReadAheadLen != 0 && absPos >= ReadAheadBase &&
+                    absPos + one_size <= ReadAheadBase + (tjs_uint64)ReadAheadLen)
+                {
+                    memcpy((tjs_uint8*)buffer + write_size,
+                           ReadAheadBuf.data() + (tjs_uint)(absPos - ReadAheadBase), one_size);
+                    served = true;
+                }
+            }
+            if (!served)
+            {
+                // 大块请求或预读没覆盖到：直接读，保持原有行为（短读会抛错）
+                InvalidateReadAhead();
+                Stream->SetPosition(absPos);
+                Stream->ReadBuffer((tjs_uint8*)buffer + write_size, one_size);
+            }
         }
 
         // execute filter (for encryption method)
@@ -903,6 +947,10 @@ tjs_uint tTVPXP3ArchiveStream::Read(void* buffer, tjs_uint read_size)
         write_size += one_size;
     }
 
+    TVPStorageReadMs += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - _t0)
+                            .count();
+    TVPStorageReadBytes += write_size;
     return write_size;
 }
 //---------------------------------------------------------------------------

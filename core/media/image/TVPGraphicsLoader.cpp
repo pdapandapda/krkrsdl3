@@ -1114,6 +1114,28 @@ static tTVPBitmap* TVPInternalLoadBitmap(const ttstr& _name,
                                          tTVPGraphicLoadMode mode,
                                          ttstr* provincename)
 {
+    // 诊断：把一次图片载入拆成"读存储"和"解码"两段（见 [LOAD] 日志）
+    extern double TVPStorageReadMs;
+    extern tjs_uint64 TVPStorageReadBytes;
+    const tjs_uint64 _loadTick0 = TVPGetTickCount();
+    const double _readMs0 = TVPStorageReadMs;
+    const tjs_uint64 _readBytes0 = TVPStorageReadBytes;
+    ttstr name(_name), maskname;
+    auto _logLoadPerf = [&](tTVPBitmap* bmp) {
+        if (!bmp)
+            return;
+        const tjs_uint64 total = TVPGetTickCount() - _loadTick0;
+        if (total < 100)
+            return; // 只报慢的
+        const double rd = TVPStorageReadMs - _readMs0;
+        const tjs_uint64 rb = TVPStorageReadBytes - _readBytes0;
+        TVPAddLog(ttstr(TJS_N("[LOAD] ")) + name + TJS_N(" ") +
+                  ttstr((tjs_int)bmp->GetWidth()) + TJS_N("x") +
+                  ttstr((tjs_int)bmp->GetHeight()) + TJS_N(" total=") + ttstr((tjs_int)total) +
+                  TJS_N("ms read=") + ttstr((tjs_int)rd) + TJS_N("ms/") +
+                  ttstr((tjs_int)(rb / 1024)) + TJS_N("KB decode=") +
+                  ttstr((tjs_int)((double)total - rd)) + TJS_N("ms"));
+    };
     // name must be normalized.
     // if "provincename" is non-null, this function set it to province storage
     // name ( with _p suffix ) for convinience.
@@ -1121,7 +1143,6 @@ static tTVPBitmap* TVPInternalLoadBitmap(const ttstr& _name,
     // the given size, the graphic is to be tiled. give 0,0 to obtain default
     // size graphic.
 
-    ttstr name(_name), maskname;
     TVPNormalizeGraphicNames(name, &maskname, mode == glmNormal ? provincename : nullptr);
     tTVPStreamHolder holder(name); // open a storage named "name"
     tTVPRegisterGraphicInfo* handler = TVPGraphicType.QuickTest(holder.Get());
@@ -1167,7 +1188,10 @@ static tTVPBitmap* TVPInternalLoadBitmap(const ttstr& _name,
     }
 
     if (mode != glmNormal)
+    {
+        _logLoadPerf(data.Dest);
         return data.Dest;
+    }
 
     if (!maskname.IsEmpty())
     {
@@ -1209,6 +1233,7 @@ static tTVPBitmap* TVPInternalLoadBitmap(const ttstr& _name,
         TVPDoAlphaColorMat(data.Dest, alphamatcolor);
     }
 
+    _logLoadPerf(data.Dest);
     return data.Dest;
 }
 //---------------------------------------------------------------------------

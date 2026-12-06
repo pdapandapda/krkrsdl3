@@ -51,6 +51,14 @@ void TVPSwapBuffersBackend();
 // 平台覆盖层（FPS 数字 / 虚拟光标）绘制。由 Vulkan 在 EndFrame 内、窗口 pass
 // 结束前调用；GL 路径在 TVPSwapBuffersBackend 内调用。各平台入口实现。
 void TVPDrawPlatformOverlay();
+// 游戏真正产出一帧并送显时调用一次（TVPWindow::PresentTexture）。
+// FPS 叠加层用它统计"实际游戏帧率"——独立呈现线程会按 60Hz 重复送同一帧，
+// 不能拿来当帧率。
+void TVPNotifyGameFrame();
+// 诊断：取走并清零上一次调用以来 TVPWindow::UpdateContent() 里
+// Update()（CPU 合成各层）与 Show()（上传 DrawBuffer + 送显）的累计毫秒数。
+// 宿主用它在一个逻辑帧内区分"脚本/事件/加载"与"合成"、"上传"。
+void TVPGetDrawDeviceFrameCosts(double* updateMs, double* showMs);
 // GL 上下文归属。单线程平台是空实现；Switch 上逻辑线程与独立呈现线程交替
 // 使用同一个 EGL 上下文，每次进入 GL 调用前都要显式 make current（同一
 // context 同一时刻只能在一个线程 current，切过去之后另一个线程的调用就失效）。
