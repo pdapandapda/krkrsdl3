@@ -47,8 +47,46 @@ extern "C" int SwitchAvailableCoreCount(u64* out_mask)
     return cores > 0 ? cores : 1;
 }
 
-// 诊断：打印核掩码、可用核数、是否为 Application 模式，
-// 并实测 std::thread 是否真的跨核并行。启动时执行一次，约 100ms。
+// 主机系统语言是否为中文。
+//
+// 走 set 服务拿系统设置里的语言码（不是 NACP 里声明的 DesiredLanguage，
+// 那个只会读我们自己的 control.nacp）。简体、繁体、港台都算中文；
+// 其他语言（英文/日文/韩文等）统一按英文界面处理。
+// 结果缓存，服务初始化后立即 setExit，不长期占用。
+extern "C" int SwitchSystemLanguageIsChinese(void)
+{
+    static int cached = -1;
+    if (cached >= 0)
+        return cached;
+    cached = 0;
+
+    const bool inited = R_SUCCEEDED(setInitialize());
+    u64 code = 0;
+    SetLanguage lang = SetLanguage_ENUS;
+    if (R_SUCCEEDED(setGetSystemLanguage(&code)) && R_SUCCEEDED(setMakeLanguage(code, &lang)))
+    {
+        switch (lang)
+        {
+            case SetLanguage_ZHCN:
+            case SetLanguage_ZHTW:
+            case SetLanguage_ZHHANS:
+            case SetLanguage_ZHHANT:
+                cached = 1;
+                break;
+            default:
+                cached = 0;
+                break;
+        }
+    }
+    if (inited)
+        setExit();
+
+    SDL_Log("[I18N] system language=0x%llx (%d) -> UI %s", (unsigned long long)code, (int)lang,
+            cached ? "zh" : "en");
+    return cached;
+}
+
+// 诊断：打印核掩码、可用核数、是否为 Application 模式，// 并实测 std::thread 是否真的跨核并行。启动时执行一次，约 100ms。
 static void SwitchBenchMultiThread()
 {
     const int kIters = 12000000;

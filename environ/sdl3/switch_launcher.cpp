@@ -18,6 +18,17 @@
 extern "C" void SwitchPumpNativeTouch(void (*cb)(uint64_t id, float x, float y, int type));
 // 与真实运行时同一个探测函数（switch_core.cpp）：核掩码随启动方式/机型变化
 extern "C" int SwitchAvailableCoreCount(u64* out_mask);
+// 系统语言是否为中文（跟随主机设置：简中/繁中/港台都算中文）
+extern "C" int SwitchSystemLanguageIsChinese(void);
+
+// 界面语言：默认中文，主机不是中文环境时整块切成英文。
+// 用 Tr("中文", "English") 在调用点就地取，字符串不集中到表里，
+// 以后加一句文案不用再回头改索引。
+static bool g_ui_en = false;
+static inline const char* Tr(const char* zh, const char* en)
+{
+    return g_ui_en ? en : zh;
+}
 
 namespace krkrsdl3 {
 namespace {
@@ -53,15 +64,25 @@ enum class LauncherPage { Browse, Settings };
 // 设置页：渲染后端选项。auto = 跟随默认（Switch 上优先 vulkan）
 struct RendererOption {
     const char* key;  // 写进 ini 的值
-    const char* label;
-    const char* desc;
+    const char* label_zh;
+    const char* label_en;
+    const char* desc_zh;
+    const char* desc_en;
 };
 
 static const RendererOption kRendererOptions[] = {
-    {"auto",     "自动（推荐）", "跟随默认：Switch 上优先 vulkan，不可用时回退"},
-    {"vulkan",   "vulkan",       "NVK 原生 Vulkan：G610 上最快，日常用这个"},
-    {"opengl",   "opengl",       "EGL / GLES：兼容性更好，但明显更卡"},
-    {"software", "software",     "CPU 软渲染：最慢，仅作应急"},
+    {"auto", "自动（推荐）", "Auto (recommended)",
+     "跟随默认：Switch 上优先 vulkan，不可用时自动回退",
+     "Follow the default: prefer vulkan, fall back when unavailable"},
+    {"vulkan", "vulkan", "vulkan",
+     "NVK 原生 Vulkan：最快，日常用这个",
+     "Native NVK Vulkan: fastest, use this by default"},
+    {"opengl", "opengl", "opengl",
+     "EGL / GLES：兼容性更好，但明显更卡",
+     "EGL / GLES: better compatibility, noticeably slower"},
+    {"software", "software", "software",
+     "CPU 软渲染：最慢，仅作应急",
+     "CPU rasterizer: slowest, emergency only"},
 };
 static constexpr int kRendererOptionCount =
     static_cast<int>(sizeof(kRendererOptions) / sizeof(kRendererOptions[0]));
@@ -196,7 +217,9 @@ static std::vector<BrowserEntry> ListDirectory(const std::string& current_dir)
     std::vector<BrowserEntry> entries;
 
     if (norm != "sdmc:/") {
-        entries.push_back({EntryType::ParentDir, ".. （返回上一级目录）", GetParentDir(norm), "B 返回"});
+        entries.push_back({EntryType::ParentDir,
+                           std::string(".. ") + Tr("（返回上一级目录）", "(parent directory)"),
+                           GetParentDir(norm), Tr("B 返回", "B back")});
     }
 
     DIR* dir = opendir(norm.c_str());
@@ -220,7 +243,8 @@ static std::vector<BrowserEntry> ListDirectory(const std::string& current_dir)
                 EntryType::Directory,
                 std::string(dname) + "/",
                 full,
-                is_game ? "[目录 - 可启动]  A打开 / Y运行" : "[目录]  A打开 / Y运行"
+                is_game ? Tr("[目录 - 可启动]  A打开 / Y运行", "[dir - launchable]  A open / Y run")
+                        : Tr("[目录]  A打开 / Y运行", "[dir]  A open / Y run")
             });
         } else if (FileExists(full)) {
             size_t len = std::strlen(dname);
@@ -231,7 +255,8 @@ static std::vector<BrowserEntry> ListDirectory(const std::string& current_dir)
                     EntryType::LaunchFile,
                     dname,
                     full,
-                    is_tjs ? "[入口脚本]  A启动" : "[XP3封包]  A启动"
+                    is_tjs ? Tr("[入口脚本]  A启动", "[entry script]  A launch")
+                           : Tr("[XP3封包]  A启动", "[XP3 pack]  A launch")
                 });
             }
         }
@@ -273,6 +298,7 @@ static void DrawText(SDL_Renderer* renderer, TTF_Font* font, const std::string& 
 
 bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
 {
+    g_ui_en = (SwitchSystemLanguageIsChinese() == 0);
     if (!TTF_Init()) {
         SDL_Log("[LAUNCHER] TTF_Init failed: %s", SDL_GetError());
         return false;
@@ -497,9 +523,10 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
             SDL_SetRenderDrawColor(renderer, 30, 36, 52, 255);
             SDL_FRect s_header{0, 0, 1280, 86};
             SDL_RenderFillRect(renderer, &s_header);
-            DrawText(renderer, font_title, std::string("设置"), 50.0f, 20.0f,
+            DrawText(renderer, font_title, std::string(Tr("设置", "Settings")), 50.0f, 20.0f,
                      SDL_Color{240, 244, 255, 255});
-            DrawText(renderer, font_sub, std::string("保存到 ") + kSwitchConfigPath,
+            DrawText(renderer, font_sub,
+                     std::string(Tr("保存到 ", "Saved to ")) + kSwitchConfigPath,
                      50.0f, 56.0f, SDL_Color{150, 162, 185, 255});
             DrawGear(renderer, kGearCx, kGearCy, kGearRadius, true);
 
@@ -512,9 +539,11 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                                    settings_row == 0 ? 115 : 48,
                                    settings_row == 0 ? 215 : 66, 255);
             SDL_RenderFillRect(renderer, &card0);
-            DrawText(renderer, font_item, std::string("渲染后端"), 74.0f, row_y[0] + 24.0f,
-                     SDL_Color{255, 255, 255, 255});
-            DrawText(renderer, font_item, std::string(kRendererOptions[renderer_idx].label),
+            DrawText(renderer, font_item, std::string(Tr("渲染后端", "Renderer")), 74.0f,
+                     row_y[0] + 24.0f, SDL_Color{255, 255, 255, 255});
+            DrawText(renderer, font_item,
+                     std::string(Tr(kRendererOptions[renderer_idx].label_zh,
+                                    kRendererOptions[renderer_idx].label_en)),
                      760.0f, row_y[0] + 24.0f, SDL_Color{255, 255, 255, 255});
 
             SDL_FRect card1{50.0f, row_y[1], 1180.0f, row_h};
@@ -522,25 +551,31 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                                    settings_row == 1 ? 115 : 48,
                                    settings_row == 1 ? 215 : 66, 255);
             SDL_RenderFillRect(renderer, &card1);
-            DrawText(renderer, font_item, std::string("显示 FPS"), 74.0f, row_y[1] + 24.0f,
-                     SDL_Color{255, 255, 255, 255});
-            DrawText(renderer, font_item, std::string(cfg.show_fps ? "开" : "关"),
+            DrawText(renderer, font_item, std::string(Tr("显示 FPS", "Show FPS")), 74.0f,
+                     row_y[1] + 24.0f, SDL_Color{255, 255, 255, 255});
+            DrawText(renderer, font_item,
+                     std::string(cfg.show_fps ? Tr("开", "On") : Tr("关", "Off")),
                      760.0f, row_y[1] + 24.0f,
                      cfg.show_fps ? SDL_Color{140, 235, 170, 255} : SDL_Color{230, 160, 150, 255});
 
             // 选中行的说明
             std::string desc;
             if (settings_row == 0)
-                desc = std::string("说明: ") + kRendererOptions[renderer_idx].desc +
-                       "    （右 / A: 下一个，左: 上一个）";
+                desc = std::string(Tr("说明: ", "Note: ")) +
+                       Tr(kRendererOptions[renderer_idx].desc_zh,
+                          kRendererOptions[renderer_idx].desc_en) +
+                       Tr("    （右 / A: 下一个，左: 上一个）",
+                          "    (right / A: next, left: previous)");
             else
-                desc = std::string("说明: 屏幕左上角显示帧率；游戏内 Y 键仍可临时切换（不写盘）");
+                desc = std::string(Tr("说明: 屏幕左上角显示帧率；游戏内 Y 键仍可临时切换（不写盘）",
+                                      "Note: frame rate at top-left; Y in game still toggles it "
+                                      "temporarily (not saved)"));
             DrawText(renderer, font_sub, desc, 50.0f, 342.0f, SDL_Color{185, 198, 224, 255});
-            DrawText(renderer, font_sub, std::string("上 / 下: 选择设置项"),
+            DrawText(renderer, font_sub, std::string(Tr("上 / 下: 选择设置项", "Up / Down: pick a row")),
                      50.0f, 376.0f, SDL_Color{150, 162, 185, 255});
 
-            std::string last_line = "上次运行: ";
-            last_line += cfg.last_target.empty() ? std::string("（无）") : cfg.last_target;
+            std::string last_line = Tr("上次运行: ", "Last played: ");
+            last_line += cfg.last_target.empty() ? std::string(Tr("（无）", "(none)")) : cfg.last_target;
             DrawText(renderer, font_sub, last_line, 50.0f, 430.0f, SDL_Color{150, 162, 185, 255});
 
             // 实时核数：hbmenu(applet)=3，Sphaira 应用模式=4，后继机型更多。
@@ -549,21 +584,24 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                 u64 mask = 0;
                 const int cores = SwitchAvailableCoreCount(&mask);
                 char buf[128];
-                std::snprintf(buf, sizeof(buf), "可用核心: %d 核（coremask 0x%llx）", cores,
-                              (unsigned long long)mask);
+                std::snprintf(buf, sizeof(buf),
+                              Tr("可用核心: %d 核（coremask 0x%llx）", "Cores: %d (coremask 0x%llx)"),
+                              cores, (unsigned long long)mask);
                 DrawText(renderer, font_sub, std::string(buf), 50.0f, 462.0f,
                          SDL_Color{150, 162, 185, 255});
             }
 
             if (settings_saved_tick != 0 && (now - settings_saved_tick) < 2000) {
-                DrawText(renderer, font_sub, std::string("已保存"), 760.0f, 376.0f,
+                DrawText(renderer, font_sub, std::string(Tr("已保存", "Saved")), 760.0f, 376.0f,
                          SDL_Color{140, 235, 170, 255});
             }
 
             SDL_SetRenderDrawColor(renderer, 26, 31, 44, 255);
             SDL_FRect s_footer{0, 650, 1280, 70};
             SDL_RenderFillRect(renderer, &s_footer);
-            DrawText(renderer, font_sub, std::string("B: 返回列表    +: 退出    改动立即写入 ini，下次启动继续生效"),
+            DrawText(renderer, font_sub,
+                     Tr("B: 返回列表    +: 退出    改动立即写入 ini，下次启动继续生效",
+                        "B: back to list    +: exit    changes are saved to ini immediately"),
                      50.0f, 664.0f, SDL_Color{185, 198, 224, 255});
 
             SDL_RenderPresent(renderer);
@@ -729,14 +767,16 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
         SDL_FRect header{0, 0, 1280, 86};
         SDL_RenderFillRect(renderer, &header);
 
-        DrawText(renderer, font_title, "当前目录: " + current_dir, 50.0f, 24.0f,
+        DrawText(renderer, font_title, std::string(Tr("当前目录: ", "Directory: ")) + current_dir, 50.0f, 24.0f,
                  SDL_Color{240, 244, 255, 255});
         // 右上角齿轮：设置入口（触屏可点）
         DrawGear(renderer, kGearCx, kGearCy, kGearRadius, false);
 
         // 列表区
         if (items.empty()) {
-            DrawText(renderer, font_item, "（当前目录为空，按 B 键返回上一级目录）",
+            DrawText(renderer, font_item,
+                     Tr("（当前目录为空，按 B 键返回上一级目录）",
+                        "(empty directory - press B to go up)"),
                      80.0f, 220.0f, SDL_Color{255, 190, 120, 255});
         } else {
             int total = static_cast<int>(items.size());
@@ -760,7 +800,8 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
                     SDL_FRect run_btn{50.0f + 1180.0f - 220.0f, y + 6.0f, 210.0f, 44.0f};
                     SDL_SetRenderDrawColor(renderer, is_sel ? 38 : 44, is_sel ? 160 : 120, 96, 255);
                     SDL_RenderFillRect(renderer, &run_btn);
-                    DrawText(renderer, font_sub, "Y / 点此直接运行", run_btn.x + 22.0f, y + 15.0f,
+                    DrawText(renderer, font_sub, Tr("Y / 点此直接运行", "Y / tap to run"),
+                             run_btn.x + 22.0f, y + 15.0f,
                              SDL_Color{255, 255, 255, 255});
                 }
 
@@ -785,10 +826,12 @@ bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
         SDL_FRect footer{0, 650, 1280, 70};
         SDL_RenderFillRect(renderer, &footer);
         DrawText(renderer, font_sub,
-                 "A: 打开目录/启动文件   Y: 直接运行高亮目录   B: 返回上级(根目录退出)   X: 刷新",
+                 Tr("A: 打开目录/启动文件   Y: 直接运行高亮目录   B: 返回上级(根目录退出)   X: 刷新",
+                    "A: open / launch   Y: run highlighted dir   B: up (exit at root)   X: refresh"),
                  50.0f, 664.0f, SDL_Color{185, 198, 224, 255});
         DrawText(renderer, font_sub,
-                 "摇杆 / D-pad: 选择    L / R: 翻页    -: 设置(或点右上角齿轮)    +: 退出",
+                 Tr("摇杆 / D-pad: 选择    L / R: 翻页    -: 设置(或点右上角齿轮)    +: 退出",
+                    "Stick / D-pad: select    L / R: page    -: settings (or the gear)    +: exit"),
                  50.0f, 692.0f, SDL_Color{140, 155, 182, 255});
 
         SDL_RenderPresent(renderer);

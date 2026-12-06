@@ -998,6 +998,10 @@ constexpr float STICK_MAX_STEP = 0.015f;
 
 
 bool g_stickCursorVisible = false;
+// 触摸之后光标要"重新解锁"才会出现：手指接管时把光标藏掉，之后只有一次
+// 明确的大幅推杆（>50%）才把它放回来。否则拇指搭在摇杆上产生的十几%
+// 漂移会把光标反复顶出来，看起来就是"触摸了光标还在"。
+std::atomic<bool> g_stickCursorArmed{true};
 float g_stickCursorX = 0.5f;
 float g_stickCursorY = 0.5f;
 float g_leftStickX = 0.0f;
@@ -1116,8 +1120,14 @@ void pollStickAxes()
                 STICK_DEADZONE * 100.0f);
     }
 
-    if (g_leftStickX != 0.0f || g_leftStickY != 0.0f)
+    const float mag = sqrtf(g_leftStickX * g_leftStickX + g_leftStickY * g_leftStickY);
+    if (g_stickCursorArmed.load(std::memory_order_relaxed)) {
+        if (mag > 0.0f)
+            g_stickCursorVisible = true;
+    } else if (mag > 0.5f) {
+        g_stickCursorArmed.store(true, std::memory_order_relaxed);
         g_stickCursorVisible = true;
+    }
 }
 
 inline void updateStickCursor(Uint64 nowMs) {
@@ -1384,7 +1394,9 @@ inline void drawGlCursorRect(int cx, int cy, int w, int h, int winH, float r, fl
 }
 
 inline void hideStickCursorOnTouch() {
+    // 触摸优先：藏掉虚拟光标，并等一次明确推杆才允许它回来
     g_stickCursorVisible = false;
+    g_stickCursorArmed.store(false, std::memory_order_relaxed);
     g_leftStickX = 0.0f;
     g_leftStickY = 0.0f;
     g_rightStickY = 0.0f;
