@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <vector>
+#include <mutex>
 
 //---------------------------------------------------------------------------
 // 窗口贴图合成调度器
@@ -16,6 +17,25 @@
 // 历史说明：本文件原为 GL 直写实现（shader/纹理/绘制），
 // GL 代码已迁移至 backend/GLRenderBackend.cpp，此处不再包含任何图形 API 调用。
 //---------------------------------------------------------------------------
+
+// 合成器全局递归锁（声明见 TVPCompositor.h）。函数内静态变量避免静态初始化顺序问题。
+namespace krkrsdl3
+{
+static std::recursive_mutex& CompositorMutex()
+{
+    static std::recursive_mutex m;
+    return m;
+}
+void TVPLockCompositor()
+{
+    CompositorMutex().lock();
+}
+void TVPUnlockCompositor()
+{
+    CompositorMutex().unlock();
+}
+} // namespace krkrsdl3
+
 static std::vector<TVPSprite*> renderTexture;
 
 namespace krkrsdl3
@@ -116,12 +136,14 @@ void fetchGLInfo()
 // 素材加入渲染
 void TVPJoinTexture(TVPSprite* sp)
 {
+    tTVPCompositorLock lk;
     renderTexture.push_back(sp);
 }
 
 // 素材离开渲染
 void TVPDepartTexture(TVPSprite* sp)
 {
+    tTVPCompositorLock lk;
     for (size_t i = 0; i < renderTexture.size(); i++)
     {
         if (renderTexture.at(i)->texture == sp->texture)
@@ -143,6 +165,7 @@ static void TVPCalcLetterbox(TVPSprite* sp, int winWidth, int winHeight)
 
 void TVPRenderOnce(int winWidth, int winHeight)
 {
+    tTVPCompositorLock lk;
     iTVPRenderBackend* backend = TVPGetRenderBackend();
     if (!backend)
         return;
@@ -193,6 +216,7 @@ void TVPRenderOnce(int winWidth, int winHeight)
 // 创建素材
 void TVPCreateTexture(TVPSprite& sp)
 {
+    tTVPCompositorLock lk;
     iTVPRenderBackend* backend = TVPGetRenderBackend();
     if (!backend)
         return;
@@ -202,6 +226,7 @@ void TVPCreateTexture(TVPSprite& sp)
 // 更新素材
 void TVPUpdateTexture(TVPSprite* sp, uint8_t* buff, int width, int height, int pitch)
 {
+    tTVPCompositorLock lk;
     iTVPRenderBackend* backend = TVPGetRenderBackend();
     if (!backend || !sp->texture)
         return;
@@ -211,6 +236,7 @@ void TVPUpdateTexture(TVPSprite* sp, uint8_t* buff, int width, int height, int p
 // 销毁素材
 void TVPDestroyTexture(TVPSprite* sp)
 {
+    tTVPCompositorLock lk;
     iTVPRenderBackend* backend = TVPGetRenderBackend();
     // 借用的纹理（GPU 别名）不由 sprite 销毁，只解除引用
     if (backend && sp->texture && !sp->borrowedTexture)
@@ -222,6 +248,7 @@ void TVPDestroyTexture(TVPSprite* sp)
 // TODO 或许应该和window整合起来管理
 void TVPClearAllTexture()
 {
+    tTVPCompositorLock lk;
     for (auto sp : renderTexture)
     {
         TVPDestroyTexture(sp);

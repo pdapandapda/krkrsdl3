@@ -75,6 +75,7 @@ tTVPBasicDrawDevice::~tTVPBasicDrawDevice()
 //---------------------------------------------------------------------------
 void tTVPBasicDrawDevice::Destruct()
 {
+    krkrsdl3::tTVPCompositorLock lk;
     // 解除窗口对呈现贴图的借用，并释放呈现转化用的 scratch 贴图
     if (Window)
         Window->ReleaseBorrowedTexture();
@@ -535,6 +536,9 @@ void tTVPBasicDrawDevice::Update()
 //---------------------------------------------------------------------------
 void tTVPBasicDrawDevice::Show()
 {
+    // 与独立呈现线程串行化：本函数会把 DrawBuffer 上传成 compositor 贴图，
+    // 而呈现线程同时在读同一批贴图。
+    krkrsdl3::tTVPCompositorLock lk;
     if (!Window || !Manager)
         return;
     iTVPBaseBitmap* buf = Manager->GetDrawBuffer();

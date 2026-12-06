@@ -1,12 +1,14 @@
 #ifdef _KRKRSDL3_SWITCH
 
 #include "switch_launcher.h"
+#include "switch_config.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 #include <switch.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -38,6 +40,96 @@ struct TouchTapState {
 };
 
 static TouchTapState g_tap;
+
+// 逻辑坐标(1280x720) → 实际输出的缩放系数。TV 1080p 时为 1.5。
+// 文字按 1/scale 的尺寸绘制，配合 render scale 就能以原生分辨率出字，
+// 在 1080p 上不会糊成一片。
+static float g_ui_scale = 1.0f;
+
+enum class LauncherPage { Browse, Settings };
+
+// 设置页：渲染后端选项。auto = 跟随默认（Switch 上优先 vulkan）
+struct RendererOption {
+    const char* key;  // 写进 ini 的值
+    const char* label;
+    const char* desc;
+};
+
+static const RendererOption kRendererOptions[] = {
+    {"auto",     "自动（推荐）", "跟随默认：Switch 上优先 vulkan，不可用时回退"},
+    {"vulkan",   "vulkan",       "NVK 原生 Vulkan：G610 上最快，日常用这个"},
+    {"opengl",   "opengl",       "EGL / GLES：兼容性更好，但明显更卡"},
+    {"software", "software",     "CPU 软渲染：最慢，仅作应急"},
+};
+static constexpr int kRendererOptionCount =
+    static_cast<int>(sizeof(kRendererOptions) / sizeof(kRendererOptions[0]));
+
+static int RendererIndexOf(const std::string& value)
+{
+    if (value.empty())
+        return 0;
+    for (int i = 0; i < kRendererOptionCount; ++i) {
+        if (value == kRendererOptions[i].key)
+            return i;
+    }
+    return 0;
+}
+
+// 右上角设置齿轮的位置（逻辑坐标 1280x720）。绘制与触屏命中都用这一份。
+constexpr float kGearCx = 1280.0f - 56.0f;
+constexpr float kGearCy = 43.0f;
+constexpr float kGearRadius = 20.0f;
+constexpr float kGearHitR = 30.0f;
+
+// 用 triangle list 画齿轮：8 个齿 + 圆盘 + 中心孔。
+// 不走字体里的 ⚙ 字形，DroidSansFallback 不一定有，画出来更可控。
+static void AppendDisc(std::vector<SDL_Vertex>& v, float cx, float cy, float radius,
+                       const SDL_FColor& c, int segments = 28)
+{
+    for (int i = 0; i < segments; ++i) {
+        const float a1 = static_cast<float>(i) * 6.2831853f / segments;
+        const float a2 = static_cast<float>(i + 1) * 6.2831853f / segments;
+        v.push_back({{cx, cy}, c, {0.0f, 0.0f}});
+        v.push_back({{cx + cosf(a1) * radius, cy + sinf(a1) * radius}, c, {0.0f, 0.0f}});
+        v.push_back({{cx + cosf(a2) * radius, cy + sinf(a2) * radius}, c, {0.0f, 0.0f}});
+    }
+}
+
+static void DrawGear(SDL_Renderer* renderer, float cx, float cy, float radius, bool hot)
+{
+    const SDL_FColor body = hot ? SDL_FColor{0.62f, 0.82f, 1.0f, 1.0f}
+                                : SDL_FColor{0.80f, 0.85f, 0.93f, 1.0f};
+    const SDL_FColor hole{0.118f, 0.141f, 0.204f, 1.0f}; // 与顶栏同色，形成"孔"
+
+    std::vector<SDL_Vertex> v;
+    v.reserve(8 * 6 + 28 * 3 + 28 * 3);
+
+    // 齿：8 个梯形
+    constexpr int teeth = 8;
+    for (int i = 0; i < teeth; ++i) {
+        const float a0 = static_cast<float>(i) * 6.2831853f / teeth;
+        const float half = 0.115f;
+        const float r0 = radius * 0.80f;
+        const float r1 = radius * 1.10f;
+        const float a1 = a0 - half, a2 = a0 + half;
+        const float p0x = cx + cosf(a1) * r0, p0y = cy + sinf(a1) * r0;
+        const float p1x = cx + cosf(a2) * r0, p1y = cy + sinf(a2) * r0;
+        const float p2x = cx + cosf(a2) * r1, p2y = cy + sinf(a2) * r1;
+        const float p3x = cx + cosf(a1) * r1, p3y = cy + sinf(a1) * r1;
+        v.push_back({{p0x, p0y}, body, {0.0f, 0.0f}});
+        v.push_back({{p1x, p1y}, body, {0.0f, 0.0f}});
+        v.push_back({{p2x, p2y}, body, {0.0f, 0.0f}});
+        v.push_back({{p0x, p0y}, body, {0.0f, 0.0f}});
+        v.push_back({{p2x, p2y}, body, {0.0f, 0.0f}});
+        v.push_back({{p3x, p3y}, body, {0.0f, 0.0f}});
+    }
+    // 齿轮主体盘
+    AppendDisc(v, cx, cy, radius * 0.86f, body);
+    // 中心孔
+    AppendDisc(v, cx, cy, radius * 0.34f, hole);
+
+    SDL_RenderGeometry(renderer, nullptr, v.data(), static_cast<int>(v.size()), nullptr, 0);
+}
 
 static void LauncherTouchCallback(uint64_t /*id*/, float x, float y, int type)
 {
@@ -79,6 +171,15 @@ static std::string GetParentDir(const std::string& current)
     if (pos == std::string::npos || pos <= 5) // "sdmc:/" 的 '/' 在索引 5
         return "sdmc:/";
     return norm.substr(0, pos);
+}
+
+// 摇杆死区与游戏内保持一致（15% 径向），幅值映射到 0..1
+static float StickAxis(int32_t raw)
+{
+    float v = static_cast<float>(raw) / 32767.0f;
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
 }
 
 static bool HasGameMarker(const std::string& dir_path)
@@ -156,7 +257,10 @@ static void DrawText(SDL_Renderer* renderer, TTF_Font* font, const std::string& 
         return;
     SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer, surf);
     if (tex) {
-        SDL_FRect dst{x, y, static_cast<float>(surf->w), static_cast<float>(surf->h)};
+        // 字形已按 g_ui_scale 放大过；这里按 1/scale 落位，
+        // 布局坐标仍是 1280x720 那一套。
+        const float inv = (g_ui_scale > 0.0f) ? (1.0f / g_ui_scale) : 1.0f;
+        SDL_FRect dst{x, y, static_cast<float>(surf->w) * inv, static_cast<float>(surf->h) * inv};
         SDL_RenderTexture(renderer, tex, nullptr, &dst);
         SDL_DestroyTexture(tex);
     }
@@ -165,14 +269,29 @@ static void DrawText(SDL_Renderer* renderer, TTF_Font* font, const std::string& 
 
 } // namespace
 
-bool RunSwitchGameLauncher(std::string& out_target_path)
+bool RunSwitchGameLauncher(std::string& out_target_path, SwitchConfig& cfg)
 {
     if (!TTF_Init()) {
         SDL_Log("[LAUNCHER] TTF_Init failed: %s", SDL_GetError());
         return false;
     }
 
-    SDL_Window* win = SDL_CreateWindow("Kirikiri SDL3 Launcher", 1920, 1080,
+    // 按当前运行模式取原生分辨率：便携 1280x720，TV(dock) 1920x1080。
+    // 以前固定建 1920x1080 的窗，但 SDL/VI 那层实际只拿到 720p 的 NWindow，
+    // 于是 1280x720 的画面就贴在 1080p 屏幕左上角，只占 2/3，右下全黑。
+    int native_w = 1280, native_h = 720;
+    {
+        const AppletOperationMode mode = appletGetOperationMode();
+        if (mode != AppletOperationMode_Handheld) {
+            native_w = 1920;
+            native_h = 1080;
+        }
+        SDL_Log("[LAUNCHER] operation mode=%d (%s) native=%dx%d",
+                (int)mode, mode == AppletOperationMode_Handheld ? "handheld" : "tv",
+                native_w, native_h);
+    }
+
+    SDL_Window* win = SDL_CreateWindow("Kirikiri SDL3 Launcher", native_w, native_h,
                                        SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL);
     if (!win) {
         SDL_Log("[LAUNCHER] SDL_CreateWindow failed: %s", SDL_GetError());
@@ -187,8 +306,31 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         TTF_Quit();
         return false;
     }
-    SDL_SetRenderLogicalPresentation(renderer, 1280, 720, SDL_LOGICAL_PRESENTATION_LETTERBOX);
     SDL_SetRenderVSync(renderer, 1);
+
+    // 布局坐标固定按 1280x720 写，实际输出由 render scale 拉伸到原生分辨率
+    // （便携 1.0x，TV 1.5x）。不用 logical presentation：Switch 后端上它
+    // 既没生效也掩盖了真实输出尺寸。
+    float applied_scale = 0.0f;
+    int applied_out_w = 0, applied_out_h = 0;
+    auto apply_output_scale = [&]() {
+        int ow = 0, oh = 0;
+        SDL_GetRenderOutputSize(renderer, &ow, &oh);
+        if (ow <= 0 || oh <= 0)
+            return;
+        if (ow == applied_out_w && oh == applied_out_h)
+            return;
+        applied_out_w = ow;
+        applied_out_h = oh;
+        applied_scale = static_cast<float>(ow) / 1280.0f;
+        const float sy = static_cast<float>(oh) / 720.0f;
+        SDL_SetRenderViewport(renderer, nullptr);
+        SDL_SetRenderScale(renderer, applied_scale, sy);
+        SDL_Log("[LAUNCHER] output=%dx%d scale=%.2fx%.2f (logical 1280x720)",
+                ow, oh, applied_scale, sy);
+    };
+    apply_output_scale();
+    g_ui_scale = (applied_scale > 0.0f) ? applied_scale : 1.0f;
 
     const char* font_candidates[] = {
         "romfs:/DroidSansFallback.ttf",
@@ -200,9 +342,12 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
     TTF_Font* font_sub = nullptr;
     for (const char* fp : font_candidates) {
         if (FileExists(fp)) {
-            font_title = TTF_OpenFont(fp, 28);
-            font_item = TTF_OpenFont(fp, 23);
-            font_sub = TTF_OpenFont(fp, 18);
+            // 按输出缩放放大字号，配合 DrawText 里的 1/scale 落位，
+            // 1080p 下文字是原生像素而不是 1.5 倍拉伸的位图
+            const float s = g_ui_scale;
+            font_title = TTF_OpenFont(fp, static_cast<float>(28) * s);
+            font_item = TTF_OpenFont(fp, static_cast<float>(23) * s);
+            font_sub = TTF_OpenFont(fp, static_cast<float>(18) * s);
             if (font_item)
                 break;
         }
@@ -213,15 +358,41 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
     padInitializeDefault(&pad);
 
     std::string current_dir = DirExists("sdmc:/kirikiri") ? "sdmc:/kirikiri" : "sdmc:/";
+    // 上次跑过的目标：先切到它所在的目录，再把光标停在它上面。
+    // 这样从 hbmenu 进来直接就能 A 继续上次那个游戏。
+    if (!cfg.last_target.empty()) {
+        std::string parent = GetParentDir(NormalizeDir(cfg.last_target));
+        if (DirExists(parent))
+            current_dir = parent;
+    }
     std::vector<BrowserEntry> items = ListDirectory(current_dir);
     int selected = 0;
     int scroll_offset = 0;
     const int visible_rows = 8;
 
+    if (!cfg.last_target.empty() && !items.empty()) {
+        const std::string wanted = NormalizeDir(cfg.last_target);
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (NormalizeDir(items[i].full_path) == wanted) {
+                selected = static_cast<int>(i);
+                break;
+            }
+        }
+        if (selected >= visible_rows)
+            scroll_offset = selected - visible_rows + 1;
+    }
+
     Uint64 last_repeat_tick = 0;
+    bool prev_stick_up = false;
+    bool prev_stick_down = false;
     Uint64 action_cooldown_until = SDL_GetTicks() + 250; // 启动后先防抖 250ms，避免 NetLoader 残留按键误触
     bool accepted = false;
     bool running = true;
+
+    LauncherPage page = LauncherPage::Browse;
+    int renderer_idx = RendererIndexOf(cfg.renderer);
+    int settings_row = 0; // 0 = 渲染后端, 1 = FPS 开关
+    Uint64 settings_saved_tick = 0;
 
     auto change_dir = [&](const std::string& next_dir) {
         current_dir = NormalizeDir(next_dir);
@@ -237,7 +408,9 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
                 running = false;
             } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
                        ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                SDL_SetRenderLogicalPresentation(renderer, 1280, 720, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+                // 掌机↔TV 切换后输出尺寸会变，重新算一次缩放
+                applied_out_w = applied_out_h = 0;
+                apply_output_scale();
             }
         }
 
@@ -250,6 +423,152 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         Uint64 now = SDL_GetTicks();
 
         bool can_act = (now >= action_cooldown_until);
+
+        // ---- 设置页：渲染后端 + FPS 开关，改完立刻写 ini ----
+        if (page == LauncherPage::Settings) {
+            // 触屏：点行即刻切换；点右上角齿轮返回列表
+            if (g_tap.tapped) {
+                g_tap.tapped = false;
+                const float px = g_tap.x * 1280.0f;
+                const float py = g_tap.y * 720.0f;
+                const float gx = px - kGearCx, gy = py - kGearCy;
+                action_cooldown_until = now + 180;
+                if (gx * gx + gy * gy <= kGearHitR * kGearHitR) {
+                    page = LauncherPage::Browse;
+                    continue;
+                }
+                if (py >= 140.0f && py <= 218.0f) {
+                    settings_row = 0;
+                    renderer_idx = (renderer_idx + 1) % kRendererOptionCount;
+                    cfg.renderer = kRendererOptions[renderer_idx].key;
+                    SaveSwitchConfig(cfg);
+                    settings_saved_tick = now;
+                    SDL_Log("[LAUNCHER] renderer -> %s (touch)", cfg.renderer.c_str());
+                    continue;
+                }
+                if (py >= 232.0f && py <= 310.0f) {
+                    settings_row = 1;
+                    cfg.show_fps = !cfg.show_fps;
+                    SaveSwitchConfig(cfg);
+                    settings_saved_tick = now;
+                    SDL_Log("[LAUNCHER] fps -> %d (touch)", (int)cfg.show_fps);
+                    continue;
+                }
+            }
+            if (can_act && (kDown & HidNpadButton_Plus)) {
+                running = false;
+                break;
+            }
+            if (can_act && (kDown & HidNpadButton_B)) {
+                action_cooldown_until = now + 180;
+                page = LauncherPage::Browse;
+                continue;
+            }
+            if (can_act && (kDown & (HidNpadButton_AnyUp | HidNpadButton_AnyDown))) {
+                action_cooldown_until = now + 150;
+                settings_row = (settings_row == 0) ? 1 : 0;
+                continue;
+            }
+            const bool next = (kDown & (HidNpadButton_Right | HidNpadButton_A)) != 0;
+            const bool prev = (kDown & HidNpadButton_Left) != 0;
+            if (can_act && (next || prev)) {
+                action_cooldown_until = now + 180;
+                if (settings_row == 0) {
+                    renderer_idx = (renderer_idx + (next ? 1 : kRendererOptionCount - 1)) % kRendererOptionCount;
+                    cfg.renderer = kRendererOptions[renderer_idx].key;
+                    SDL_Log("[LAUNCHER] renderer -> %s (saved to %s)", cfg.renderer.c_str(),
+                            kSwitchConfigPath);
+                } else {
+                    // FPS 是开关，左右都当切换
+                    cfg.show_fps = !cfg.show_fps;
+                    SDL_Log("[LAUNCHER] fps -> %d (saved to %s)", (int)cfg.show_fps,
+                            kSwitchConfigPath);
+                }
+                SaveSwitchConfig(cfg);
+                settings_saved_tick = now;
+                continue;
+            }
+
+            apply_output_scale();
+            SDL_SetRenderDrawColor(renderer, 20, 24, 34, 255);
+            SDL_RenderClear(renderer);
+            SDL_SetRenderDrawColor(renderer, 30, 36, 52, 255);
+            SDL_FRect s_header{0, 0, 1280, 86};
+            SDL_RenderFillRect(renderer, &s_header);
+            DrawText(renderer, font_title, std::string("设置"), 50.0f, 20.0f,
+                     SDL_Color{240, 244, 255, 255});
+            DrawText(renderer, font_sub, std::string("保存到 ") + kSwitchConfigPath,
+                     50.0f, 56.0f, SDL_Color{150, 162, 185, 255});
+            DrawGear(renderer, kGearCx, kGearCy, kGearRadius, true);
+
+            // 两行：0 = 渲染后端，1 = FPS 开关
+            const float row_y[2] = {140.0f, 232.0f};
+            const float row_h = 78.0f;
+
+            SDL_FRect card0{50.0f, row_y[0], 1180.0f, row_h};
+            SDL_SetRenderDrawColor(renderer, settings_row == 0 ? 58 : 40,
+                                   settings_row == 0 ? 115 : 48,
+                                   settings_row == 0 ? 215 : 66, 255);
+            SDL_RenderFillRect(renderer, &card0);
+            DrawText(renderer, font_item, std::string("渲染后端"), 74.0f, row_y[0] + 24.0f,
+                     SDL_Color{255, 255, 255, 255});
+            DrawText(renderer, font_item, std::string(kRendererOptions[renderer_idx].label),
+                     760.0f, row_y[0] + 24.0f, SDL_Color{255, 255, 255, 255});
+
+            SDL_FRect card1{50.0f, row_y[1], 1180.0f, row_h};
+            SDL_SetRenderDrawColor(renderer, settings_row == 1 ? 58 : 40,
+                                   settings_row == 1 ? 115 : 48,
+                                   settings_row == 1 ? 215 : 66, 255);
+            SDL_RenderFillRect(renderer, &card1);
+            DrawText(renderer, font_item, std::string("显示 FPS"), 74.0f, row_y[1] + 24.0f,
+                     SDL_Color{255, 255, 255, 255});
+            DrawText(renderer, font_item, std::string(cfg.show_fps ? "开" : "关"),
+                     760.0f, row_y[1] + 24.0f,
+                     cfg.show_fps ? SDL_Color{140, 235, 170, 255} : SDL_Color{230, 160, 150, 255});
+
+            // 选中行的说明
+            std::string desc;
+            if (settings_row == 0)
+                desc = std::string("说明: ") + kRendererOptions[renderer_idx].desc +
+                       "    （右 / A: 下一个，左: 上一个）";
+            else
+                desc = std::string("说明: 屏幕左上角显示帧率；游戏内 Y 键仍可临时切换（不写盘）");
+            DrawText(renderer, font_sub, desc, 50.0f, 342.0f, SDL_Color{185, 198, 224, 255});
+            DrawText(renderer, font_sub, std::string("上 / 下: 选择设置项"),
+                     50.0f, 376.0f, SDL_Color{150, 162, 185, 255});
+
+            std::string last_line = "上次运行: ";
+            last_line += cfg.last_target.empty() ? std::string("（无）") : cfg.last_target;
+            DrawText(renderer, font_sub, last_line, 50.0f, 430.0f, SDL_Color{150, 162, 185, 255});
+
+            if (settings_saved_tick != 0 && (now - settings_saved_tick) < 2000) {
+                DrawText(renderer, font_sub, std::string("已保存"), 760.0f, 376.0f,
+                         SDL_Color{140, 235, 170, 255});
+            }
+
+            SDL_SetRenderDrawColor(renderer, 26, 31, 44, 255);
+            SDL_FRect s_footer{0, 650, 1280, 70};
+            SDL_RenderFillRect(renderer, &s_footer);
+            DrawText(renderer, font_sub, std::string("B: 返回列表    +: 退出    改动立即写入 ini，下次启动继续生效"),
+                     50.0f, 664.0f, SDL_Color{185, 198, 224, 255});
+
+            SDL_RenderPresent(renderer);
+            SDL_Delay(16);
+            continue;
+        }
+
+        // 顶栏右上角齿轮（触屏点它进设置）
+        if (g_tap.tapped) {
+            const float px = g_tap.x * 1280.0f;
+            const float py = g_tap.y * 720.0f;
+            const float gx = px - kGearCx, gy = py - kGearCy;
+            if (gx * gx + gy * gy <= kGearHitR * kGearHitR) {
+                g_tap.tapped = false;
+                action_cooldown_until = now + 180;
+                page = LauncherPage::Settings;
+                continue;
+            }
+        }
 
         // + 键随时退出；B 键非根目录返回上一级，根目录退出
         if (can_act && (kDown & HidNpadButton_Plus)) {
@@ -274,18 +593,35 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
             continue;
         }
 
+        // - 键进入设置页（渲染后端）
+        if (can_act && (kDown & HidNpadButton_Minus)) {
+            action_cooldown_until = now + 180;
+            page = LauncherPage::Settings;
+            continue;
+        }
+
         if (!items.empty()) {
             int total = static_cast<int>(items.size());
-            bool move_up = (kDown & HidNpadButton_AnyUp) != 0;
-            bool move_down = (kDown & HidNpadButton_AnyDown) != 0;
+
+            // 左摇杆与 D-pad 等价导航（15% 径向死区，与游戏内一致）。
+            // libnx 的 y 正方向是"上"，这里用 sy > 0.5 表示上推。
+            const HidAnalogStickState st = padGetStickPos(&pad, 0);
+            const float sy = StickAxis(st.y);
+            const bool stick_up = (sy > 0.5f);
+            const bool stick_down = (sy < -0.5f);
+
+            bool move_up = (kDown & HidNpadButton_AnyUp) != 0 || (stick_up && !prev_stick_up);
+            bool move_down = (kDown & HidNpadButton_AnyDown) != 0 || (stick_down && !prev_stick_down);
+            prev_stick_up = stick_up;
+            prev_stick_down = stick_down;
 
             if (move_up || move_down) {
                 last_repeat_tick = now + 320;
             } else if (now >= last_repeat_tick) {
-                if (kHeld & HidNpadButton_AnyUp) {
+                if ((kHeld & HidNpadButton_AnyUp) || stick_up) {
                     move_up = true;
                     last_repeat_tick = now + 150;
-                } else if (kHeld & HidNpadButton_AnyDown) {
+                } else if ((kHeld & HidNpadButton_AnyDown) || stick_down) {
                     move_down = true;
                     last_repeat_tick = now + 150;
                 }
@@ -370,6 +706,8 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         }
 
         // 顶栏显示当前路径
+        // 每帧确认一次输出尺寸（掌机↔TV 切换时窗口尺寸会变，没事件也能跟上）
+        apply_output_scale();
         SDL_SetRenderDrawColor(renderer, 20, 24, 34, 255);
         SDL_RenderClear(renderer);
 
@@ -379,6 +717,8 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
 
         DrawText(renderer, font_title, "当前目录: " + current_dir, 50.0f, 24.0f,
                  SDL_Color{240, 244, 255, 255});
+        // 右上角齿轮：设置入口（触屏可点）
+        DrawGear(renderer, kGearCx, kGearCy, kGearRadius, false);
 
         // 列表区
         if (items.empty()) {
@@ -431,11 +771,22 @@ bool RunSwitchGameLauncher(std::string& out_target_path)
         SDL_FRect footer{0, 650, 1280, 70};
         SDL_RenderFillRect(renderer, &footer);
         DrawText(renderer, font_sub,
-                 "A: 打开目录/启动文件   Y: 直接运行高亮目录   B: 返回上级(根目录退出)   X: 刷新   +: 退出",
-                 50.0f, 672.0f, SDL_Color{185, 198, 224, 255});
+                 "A: 打开目录/启动文件   Y: 直接运行高亮目录   B: 返回上级(根目录退出)   X: 刷新",
+                 50.0f, 664.0f, SDL_Color{185, 198, 224, 255});
+        DrawText(renderer, font_sub,
+                 "摇杆 / D-pad: 选择    L / R: 翻页    -: 设置(或点右上角齿轮)    +: 退出",
+                 50.0f, 692.0f, SDL_Color{140, 155, 182, 255});
 
         SDL_RenderPresent(renderer);
         SDL_Delay(16);
+    }
+
+    // 选定了就把目标记进 ini，下次进选择器直接停在它上面
+    if (accepted) {
+        cfg.last_target = out_target_path;
+        SaveSwitchConfig(cfg);
+        SDL_Log("[LAUNCHER] target=%s renderer=%s (saved to %s)",
+                cfg.last_target.c_str(), cfg.renderer.c_str(), kSwitchConfigPath);
     }
 
     if (font_title) TTF_CloseFont(font_title);

@@ -8,8 +8,10 @@
 #include <chrono>
 #include <unordered_set>
 #include <vector>
+#include <mutex>
 
 #include "Platform.h"
+#include "PlatformView.h"
 #include "TVPDebug.h"
 #include "TVPSettings.h"
 
@@ -266,6 +268,10 @@ public:
     void UpdateWindowTexture(void* handle, const uint8_t* buff, int width, int height, int pitch) override;
     void DestroyWindowTexture(void* handle) override;
     void DrawWindowTexture(void* handle, float posX, float posY, float width, float height) override;
+    void OverlayRect(float x, float y, float w, float h,
+                     float r, float g, float b, float a) override;
+    void* OverlayImageCreate(const uint8_t* rgba, int w, int h) override;
+    void OverlayImageDraw(void* handle, float x, float y, float w, float h) override;
 
     // ---- 2D 网格渲染（一般贴图 + 离屏网格绘制）----
     void* CreateTarget(int width, int height) override;
@@ -420,6 +426,9 @@ private:
     VkRenderPass windowRenderPass_ = VK_NULL_HANDLE;
     VkPipelineLayout windowPipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline windowPipeline_ = VK_NULL_HANDLE;
+    // 覆盖层管线：与窗口管线同一套 shader/layout，仅开启 alpha 混合
+    // （FPS 半透明底、光标位图边缘都要靠它）
+    VkPipeline overlayPipeline_ = VK_NULL_HANDLE;
     VkBuffer windowVertexBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory windowVertexMemory_ = VK_NULL_HANDLE;
     VkBuffer windowIndexBuffer_ = VK_NULL_HANDLE;   // 两个三角形 (0,1,2)/(2,3,0)，与 GL 后端一致
@@ -517,6 +526,28 @@ private:
 
     // 空白蒙版（1x1 全白，无蒙版时绑定）
     Texture* blankMask_ = nullptr;
+
+    // 覆盖层纯色矩形用 1x1 贴图（按颜色缓存；窗口管线采样后即纯色）。
+    // 覆盖层颜色种类固定（FPS 绿、深灰底、光标白/黑），缓存后不再重复创建。
+    struct OverlayColor
+    {
+        uint32_t rgba;
+        Texture* tex;
+    };
+    std::vector<OverlayColor> overlayColors_;
+    Texture* OverlayTextureFor(float r, float g, float b, float a);
+
+    // 延迟释放的布局转换命令缓冲。
+    // 创建纹理/离屏目标时的布局转换原本是"提交 + vkQueueWaitIdle"，
+    // 加载整屏图片时会一张图同步一次，把合成器锁长时间占住，导致独立呈现
+    // 线程拿不到锁（光标停顿）。同一队列后续提交天然排在该 barrier 之后，
+    // 因此无需等待，命令缓冲延迟到下一帧 GPU 完成后再释放即可。
+    std::mutex deferredMutex_;
+    std::vector<VkCommandBuffer> deferredCmdBuffers_;
+    // 延迟销毁的纹理：销毁时不等待全局空闲，等到下一帧 GPU 完成后再释放资源
+    std::vector<Texture*> deferredTextures_;
+    void DestroyTextureResources(Texture* texture);
+    void OverlayQuad(Texture* tex, float x, float y, float w, float h);
 
     // 2D 状态
     Target* currentTarget_ = nullptr;
@@ -756,11 +787,13 @@ bool VulkanRenderBackend::CreateSwapchain(int width, int height)
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
     vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice_, surface_, &formatCount, formats.data());
     swapchainFormat_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkColorSpaceKHR swapchainColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     for (const auto& f : formats)
     {
         if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM)
         {
             swapchainFormat_ = f.format;
+            swapchainColorSpace = f.colorSpace;
             break;
         }
     }
@@ -799,16 +832,26 @@ bool VulkanRenderBackend::CreateSwapchain(int width, int height)
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
         preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
-    uint32_t imageCount = caps.minImageCount + 1;
+    // NWindow/VI 表面只提供有限的缓冲数（实测 min=3），minImageCount+1 会请求 4 个
+    // 而不是驱动允许的数量，导致 vkCreateSwapchainKHR 返回 -3
+    // (VK_ERROR_INITIALIZATION_FAILED)。与 vulkan-test 已验证的取值保持一致：
+    // max(minImageCount, 3)，并按 maxImageCount 夹紧。
+    uint32_t imageCount = std::max(caps.minImageCount, 3u);
     if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount)
         imageCount = caps.maxImageCount;
+
+    TVPConsoleLog("[vk-swapchain] create: fmt=%d colorSpace=%d extent=%ux%u count=%u "
+                  "present=%d preXform=%d alpha=0x%x",
+                  (int)swapchainFormat_, (int)swapchainColorSpace,
+                  swapchainExtent_.width, swapchainExtent_.height, imageCount,
+                  (int)presentMode, (int)preTransform, (unsigned)VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
 
     VkSwapchainCreateInfoKHR swapInfo{};
     swapInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     swapInfo.surface = surface_;
     swapInfo.minImageCount = imageCount;
     swapInfo.imageFormat = swapchainFormat_;
-    swapInfo.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    swapInfo.imageColorSpace = swapchainColorSpace;
     swapInfo.imageExtent = swapchainExtent_;
     swapInfo.imageArrayLayers = 1;
     swapInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -1077,6 +1120,26 @@ bool VulkanRenderBackend::CreateWindowPipeline()
     pipelineInfo.subpass = 0;
 
     VkResult result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &windowPipeline_);
+    if (result == VK_SUCCESS)
+    {
+        // 覆盖层管线：同一套 shader/layout/renderPass，仅把混合打开。
+        VkPipelineColorBlendAttachmentState overlayBlend{};
+        overlayBlend.colorWriteMask = blendAttachment.colorWriteMask;
+        overlayBlend.blendEnable = VK_TRUE;
+        overlayBlend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        overlayBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        overlayBlend.colorBlendOp = VK_BLEND_OP_ADD;
+        overlayBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        overlayBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        overlayBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+
+        VkPipelineColorBlendStateCreateInfo overlayColorBlend = colorBlend;
+        overlayColorBlend.pAttachments = &overlayBlend;
+
+        VkGraphicsPipelineCreateInfo overlayInfo = pipelineInfo;
+        overlayInfo.pColorBlendState = &overlayColorBlend;
+        result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &overlayInfo, nullptr, &overlayPipeline_);
+    }
     vkDestroyShaderModule(device_, vertModule, nullptr);
     vkDestroyShaderModule(device_, fragModule, nullptr);
     if (!CheckVkResult(result, "CreateGraphicsPipelines"))
@@ -1217,6 +1280,24 @@ void VulkanRenderBackend::BeginFrame(int winWidth, int winHeight)
         return; // 上一帧仍在执行，跳过本帧
     }
 
+    // 上一帧 GPU 工作已完成（含此前提交的所有布局转换）：释放延迟的命令缓冲，
+    // 并销毁上一轮推迟的纹理（此时 GPU 确认不再引用它们）。
+    {
+        std::lock_guard<std::mutex> lk(deferredMutex_);
+        if (!deferredCmdBuffers_.empty())
+        {
+            for (VkCommandBuffer cb : deferredCmdBuffers_)
+                vkFreeCommandBuffers(device_, commandPool_, 1, &cb);
+            deferredCmdBuffers_.clear();
+        }
+        if (!deferredTextures_.empty())
+        {
+            for (Texture* tex : deferredTextures_)
+                DestroyTextureResources(tex);
+            deferredTextures_.clear();
+        }
+    }
+
     VkResult result;
     {
         auto _t = VkProf::Time(VkProf::Get().acquireMs);
@@ -1304,6 +1385,84 @@ void VulkanRenderBackend::DrawWindowTexture(void* handle, float posX, float posY
     vkCmdDrawIndexed(frameCommandBuffer_, 6, 1, 0, 0, 0);
 }
 
+// 覆盖层纯色：按颜色（含 alpha）缓存 1x1 贴图（线性+映射，直接写内存，不占上传环）。
+VulkanRenderBackend::Texture* VulkanRenderBackend::OverlayTextureFor(float r, float g, float b, float a)
+{
+    const uint8_t cr = (uint8_t)std::lround(std::clamp(r, 0.0f, 1.0f) * 255.0f);
+    const uint8_t cg = (uint8_t)std::lround(std::clamp(g, 0.0f, 1.0f) * 255.0f);
+    const uint8_t cb = (uint8_t)std::lround(std::clamp(b, 0.0f, 1.0f) * 255.0f);
+    const uint8_t ca = (uint8_t)std::lround(std::clamp(a, 0.0f, 1.0f) * 255.0f);
+    const uint32_t key = (uint32_t)cr | ((uint32_t)cg << 8) | ((uint32_t)cb << 16) | ((uint32_t)ca << 24);
+
+    for (const auto& e : overlayColors_)
+    {
+        if (e.rgba == key)
+            return e.tex;
+    }
+
+    Texture* tex = CreateTextureInternal(1, 1, false);
+    if (!tex)
+        return nullptr;
+    const uint8_t px[4] = {cr, cg, cb, ca};
+    UpdateTextureInternal(tex, px, 1, 1, 4);
+    overlayColors_.push_back({key, tex});
+    return tex;
+}
+
+// 用覆盖层管线把贴图铺到窗口像素矩形（(x,y) 从屏幕顶部量）。
+void VulkanRenderBackend::OverlayQuad(Texture* tex, float x, float y, float w, float h)
+{
+    if (!tex || tex->set == VK_NULL_HANDLE)
+        return;
+
+    WindowPushConstants pc{};
+    pc.posX = x;
+    // 窗口着色器把像素 y 映射成 1-2y/H（GL 习惯），而 Vulkan 的 NDC y=-1 才是
+    // 屏幕顶部；它靠翻转纹理 v 坐标把画面掰正，因此几何 y 轴相对屏幕是反的。
+    // 覆盖层传的是"从屏幕顶部量的像素坐标"，这里换算回去。
+    pc.posY = (float)swapchainExtent_.height - (y + h);
+    pc.sizeX = w;
+    pc.sizeY = h;
+    pc.viewW = (float)swapchainExtent_.width;
+    pc.viewH = (float)swapchainExtent_.height;
+
+    vkCmdBindPipeline(frameCommandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline_);
+    vkCmdPushConstants(frameCommandBuffer_, windowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+    vkCmdBindDescriptorSets(frameCommandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, windowPipelineLayout_,
+                            0, 1, &tex->set, 0, nullptr);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(frameCommandBuffer_, 0, 1, &windowVertexBuffer_, &offset);
+    vkCmdBindIndexBuffer(frameCommandBuffer_, windowIndexBuffer_, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(frameCommandBuffer_, 6, 1, 0, 0, 0);
+}
+
+void VulkanRenderBackend::OverlayRect(float x, float y, float w, float h,
+                                      float r, float g, float b, float a)
+{
+    if (!initialized_ || !frameActive_ || overlayPipeline_ == VK_NULL_HANDLE ||
+        w <= 0.5f || h <= 0.5f || a <= 0.002f)
+        return;
+    OverlayQuad(OverlayTextureFor(r, g, b, a), x, y, w, h);
+}
+
+void* VulkanRenderBackend::OverlayImageCreate(const uint8_t* rgba, int w, int h)
+{
+    if (!rgba || w <= 0 || h <= 0)
+        return nullptr;
+    Texture* tex = CreateTextureInternal(w, h, false);
+    if (!tex)
+        return nullptr;
+    UpdateTextureInternal(tex, rgba, w, h, w * 4);
+    return tex;
+}
+
+void VulkanRenderBackend::OverlayImageDraw(void* handle, float x, float y, float w, float h)
+{
+    if (!initialized_ || !frameActive_ || overlayPipeline_ == VK_NULL_HANDLE)
+        return;
+    OverlayQuad(FindTexture(handle), x, y, w, h);
+}
+
 void VulkanRenderBackend::EndFrame()
 {
     if (!initialized_ || !swapchain_ || swapchainDirty_ || !frameActive_)
@@ -1314,8 +1473,14 @@ void VulkanRenderBackend::EndFrame()
         frameActive_ = false;
         return;
     }
-    frameActive_ = false;
     auto _endTimer = VkProf::Time(VkProf::Get().endMs);
+
+    // 平台覆盖层（FPS 数字 / 虚拟光标）：必须在窗口 pass 结束前追加，
+    // 通过 OverlayRect 复用窗口管线绘制纯色矩形。注意此时 frameActive_
+    // 仍须为 true（OverlayRect 以此来判定窗口 pass 处于录制中）。
+    TVPDrawPlatformOverlay();
+
+    frameActive_ = false;
 
     vkCmdEndRenderPass(frameCommandBuffer_);
     if (!CheckVkResult(vkEndCommandBuffer(frameCommandBuffer_), "EndCommandBuffer"))
@@ -1504,8 +1669,12 @@ VulkanRenderBackend::Texture* VulkanRenderBackend::CreateTextureInternal(int wid
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
     vkQueueSubmit(graphicsQueue_, 1, &submitInfo, VK_NULL_HANDLE);
-    vkQueueWaitIdle(graphicsQueue_);
-    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+    // 不等待：同一队列的后续提交天然排在该布局转换之后。
+    // 命令缓冲延迟释放（见 deferredCmdBuffers_），避免加载图片时反复同步。
+    {
+        std::lock_guard<std::mutex> lk(deferredMutex_);
+        deferredCmdBuffers_.push_back(cmd);
+    }
 
     // 视图
     VkImageViewCreateInfo viewInfo{};
@@ -1773,9 +1942,11 @@ void VulkanRenderBackend::DestroyTextureInternal(Texture* texture)
         delete texture;
         return;
     }
-    // 已录制的 mesh 命令可能引用本纹理的描述符集：先提交并等待
-    FlushMeshCommands();
-    vkDeviceWaitIdle(device_);
+    // 已录制的 mesh 命令可能引用本纹理的描述符集：先提交，但不等待。
+    // 资源销毁延迟到下一帧 GPU 完成之后（见 deferredTextures_ / BeginFrame），
+    // 否则加载和换图时每张图都要 vkDeviceWaitIdle 等整个 GPU 空闲，
+    // 合成器锁会被长期占住，独立呈现线程拿不到锁 → 光标停顿。
+    FlushMeshCommands(false);
     presentedImages_.clear();
     for (size_t i = 0; i < textures_.size(); i++)
     {
@@ -1786,6 +1957,15 @@ void VulkanRenderBackend::DestroyTextureInternal(Texture* texture)
             break;
         }
     }
+    {
+        std::lock_guard<std::mutex> lk(deferredMutex_);
+        deferredTextures_.push_back(texture);
+    }
+}
+
+// 真正释放一个纹理的 GPU 资源（在 GPU 已确认不再使用该纹理后调用）
+void VulkanRenderBackend::DestroyTextureResources(Texture* texture)
+{
     if (texture->set)
         vkFreeDescriptorSets(device_, descriptorPool_, 1, &texture->set);
     if (texture->view)
@@ -1796,6 +1976,20 @@ void VulkanRenderBackend::DestroyTextureInternal(Texture* texture)
         vkDestroyImage(device_, texture->image, nullptr);
     delete texture;
 }
+
+#if 0
+    // 旧实现（保留参考）：提交后全局等待再逐项销毁
+    if (texture->set)
+        vkFreeDescriptorSets(device_, descriptorPool_, 1, &texture->set);
+    if (texture->view)
+        vkDestroyImageView(device_, texture->view, nullptr);
+    if (texture->memory)
+        vkFreeMemory(device_, texture->memory, nullptr);
+    if (texture->image)
+        vkDestroyImage(device_, texture->image, nullptr);
+    delete texture;
+}
+#endif
 
 //---------------------------------------------------------------------------
 // 窗口贴图（iTVPRenderBackend）：与一般贴图同一实现
@@ -2400,8 +2594,11 @@ void* VulkanRenderBackend::CreateTarget(int width, int height)
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
     vkQueueSubmit(graphicsQueue_, 1, &submitInfo, VK_NULL_HANDLE);
-    vkQueueWaitIdle(graphicsQueue_);
-    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+    // 同 CreateTextureInternal：不等待，命令缓冲延迟释放
+    {
+        std::lock_guard<std::mutex> lk(deferredMutex_);
+        deferredCmdBuffers_.push_back(cmd);
+    }
 
     // 视图
     VkImageViewCreateInfo viewInfo{};
@@ -3635,6 +3832,7 @@ void VulkanRenderBackend::Shutdown()
     textures_.clear();
     textureIndex_.clear();
     blankMask_ = nullptr;
+    overlayColors_.clear();
 
     if (device_ != VK_NULL_HANDLE)
     {
@@ -3731,6 +3929,15 @@ void VulkanRenderBackend::Shutdown()
             vkDestroyDescriptorSetLayout(device_, maskSetLayout_, nullptr);
         maskSetLayout_ = VK_NULL_HANDLE;
 
+        // 延迟销毁队列里可能还残留纹理（设备仍有效时先释放，避免描述符集/内存泄漏）
+        {
+            std::lock_guard<std::mutex> lk(deferredMutex_);
+            for (Texture* tex : deferredTextures_)
+                DestroyTextureResources(tex);
+            deferredTextures_.clear();
+            deferredCmdBuffers_.clear(); // 由 commandPool 一并销毁
+        }
+
         // 窗口资源
         if (commandPool_)
             vkDestroyCommandPool(device_, commandPool_, nullptr);
@@ -3759,6 +3966,8 @@ void VulkanRenderBackend::Shutdown()
             vkDestroyDescriptorSetLayout(device_, textureSetLayout_, nullptr);
         if (windowPipeline_)
             vkDestroyPipeline(device_, windowPipeline_, nullptr);
+        if (overlayPipeline_)
+            vkDestroyPipeline(device_, overlayPipeline_, nullptr);
         if (windowPipelineLayout_)
             vkDestroyPipelineLayout(device_, windowPipelineLayout_, nullptr);
         if (windowRenderPass_)

@@ -451,3 +451,8 @@ void TVPSwapBuffersBackend()
 {
     eglSwapBuffers(g_eglDisplay, g_eglSurface);
 }
+
+// 平台覆盖层（FPS/光标）：OHOS 未实现，空实现（Vulkan 后端在 OHOS 未启用）
+void TVPDrawPlatformOverlay()
+{
+}

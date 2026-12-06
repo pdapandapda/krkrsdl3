@@ -7,8 +7,18 @@
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_timer.h>
 
+#include <cmath>
 #include <map>
 #include <vector>
+#include <thread>
+#include <atomic>
+
+#ifdef _KRKRSDL3_SWITCH
+#include <switch.h>
+// 独立呈现线程（定义见文件后部）：SDL_AppInit 里就要启动，故前置声明
+static void StartPresentThread();
+static void StopPresentThread();
+#endif
 #ifdef _KRKRSDL3_EMSCRIPTEN
 #include <emscripten.h>
 #endif
@@ -16,12 +26,14 @@
 #include "TVPApplication.h"
 #include "TVPWindow.h"
 #include "Platform.h"
+#include "PlatformFile.h"
 #include "PlatformAutoTest.h"
 #include "WindowManager.h"
 #include "TVPSettings.h"
 #include "TVPCompositor.h"
 #include "TVPDebug.h"
 #include "switch_launcher.h"
+#include "switch_config.h"
 
 #include "backend/SWRenderBackend.h"
 #ifdef _KRKRSDL3_USE_OPENGL
@@ -33,8 +45,13 @@
 #include "backend/GLRenderBackend.h"
 #endif
 #ifdef _KRKRSDL3_USE_VULKAN
+#ifndef _KRKRSDL3_SWITCH
 #include <SDL3/SDL_vulkan.h>
+#endif
 #include "backend/VulkanRenderBackend.h"
+#endif
+#ifdef _KRKRSDL3_SWITCH
+#include "switch/switch_vulkan.h"
 #endif
 
 #ifndef _DEBUG
@@ -48,9 +65,79 @@ static SDL_Window* tvp_window;
 static SDL_Renderer* tvp_renderer = NULL;
 static SDL_GLContext tvp_glContext = NULL;
 
+#if defined(_KRKRSDL3_SWITCH)
+// Switch + Vulkan：Vulkan 通过 VK_NN_vi_surface 直接独占 libnx 的默认 NWindow。
+// 只要 SDL 建了窗口，EGL 就会在同一个 NWindow 上注册显示缓冲，NVK 的
+// wsi_common_switch 里 nwindowSetDimensions() 随后必然失败（swapchain 返回
+// VK_ERROR_INITIALIZATION_FAILED = -3）。所以这条路径完全不建 SDL 窗口，
+// 尺寸/标题等由下面的 shim 用 TVPSettings 兜住。
+static bool tvp_switch_no_window = false;
+#endif
+
+// 统一的窗口尺寸查询（Switch+Vulkan 无窗口时用配置值兜底）。
+// 注意：这是本文件内部的 shim，公开 API TVPGetWindowSize 在文件末尾，
+// 两者分开命名避免重定义。
+static void TVPShimWindowSize(int* w, int* h)
+{
+#ifdef _KRKRSDL3_SWITCH
+    if (tvp_switch_no_window)
+    {
+        *w = TVPSettings.window_width;
+        *h = TVPSettings.window_height;
+        return;
+    }
+#endif
+    SDL_GetWindowSize(tvp_window, w, h);
+}
+
+static void TVPShimWindowSizeInPixels(int* w, int* h)
+{
+#ifdef _KRKRSDL3_SWITCH
+    if (tvp_switch_no_window)
+    {
+        *w = TVPSettings.window_width;
+        *h = TVPSettings.window_height;
+        return;
+    }
+#endif
+    SDL_GetWindowSizeInPixels(tvp_window, w, h);
+}
+
+// 覆盖层（FPS 数字 / 虚拟光标）是否改由渲染后端绘制。
+// Vulkan 路径没有 GL 上下文也没有 SDL 窗口，GL 的 glScissor+glClear 与
+// SDL_Renderer 都不可用，改为后端 OverlayRect（窗口像素坐标纯色矩形）。
+static bool TVPUseBackendOverlay()
+{
+    krkrsdl3::iTVPRenderBackend* be = krkrsdl3::TVPGetRenderBackend();
+    return be != nullptr && std::string(be->GetName()) == "vulkan";
+}
+
 // 按后端名创建窗口（尺寸来自 TVPSettings，-window=WxH 可配置）
 static bool TVPCreateWindowForBackend(const std::string& renderer)
 {
+#if defined(_KRKRSDL3_SWITCH)
+    if (renderer == "vulkan")
+    {
+        // 见 tvp_switch_no_window 注释：Vulkan 独占默认 NWindow，不建 SDL 窗口。
+        tvp_switch_no_window = true;
+        tvp_window = NULL;
+        SDL_Log("[SWITCH-VK] skip SDL window, Vulkan owns default NWindow (%dx%d)",
+                TVPSettings.window_width, TVPSettings.window_height);
+        return true;
+    }
+    // 回退路径（software/opengl）还是要真实窗口。
+    tvp_switch_no_window = false;
+    // devkitPro 的 SDL3 switch 视频驱动在 SWITCH_CreateWindow 里无条件创建
+    // EGL window surface，所以必须先加载 EGL 库（不创建 GL 上下文）。
+    // 否则 SDL_CreateWindow 会以 "EGL not initialized" 失败——连 software
+    // 后端也一样。opengl 路径本来靠 SDL_WINDOW_OPENGL 内部加载，这里统一
+    // 提前初始化。
+    if ((renderer != "opengl") && !SDL_GL_LoadLibrary(NULL))
+    {
+        TVPConsoleLog("Switch: SDL_GL_LoadLibrary (EGL init) failed: %s", SDL_GetError());
+        return false;
+    }
+#endif
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "TVP Engine");
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
@@ -69,6 +156,11 @@ static bool TVPCreateWindowForBackend(const std::string& renderer)
         flags |= SDL_WINDOW_OPENGL;
     else if (renderer == "vulkan")
     {
+#if defined(_KRKRSDL3_SWITCH)
+        // Switch: SDL3 的 switch video 驱动既没有 Vulkan loader（无 dlopen），
+        // 也没实现 VK_NN_vi_surface。而且这条分支根本走不到——上面已经提前
+        // return 了（不建 SDL 窗口）。保留说明以便对照。
+#else
         flags |= SDL_WINDOW_VULKAN;
 #ifdef _KRKRSDL3_USE_VULKAN
         // 加载 Vulkan loader（无 vulkan 驱动时失败）
@@ -77,6 +169,7 @@ static bool TVPCreateWindowForBackend(const std::string& renderer)
             TVPConsoleLog("Vulkan loader unavailable: %s", SDL_GetError());
             return false;
         }
+#endif
 #endif
     }
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags);
@@ -137,6 +230,24 @@ static bool TVPInitRenderBackend()
 #ifdef _KRKRSDL3_USE_VULKAN
     else if (TVPSettings.renderer == "vulkan")
     {
+        VkInstance instance_ = VK_NULL_HANDLE;
+        VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+
+#if defined(_KRKRSDL3_SWITCH)
+        // Switch 上没有 Vulkan loader，SDL3 也没有 VI surface 后端：
+        // 直接对 libnx 默认 NWindow 建 instance + VK_NN_vi_surface。
+        if (!krkrsdl3::SwitchCreateVulkanInstance(&instance_))
+        {
+            TVPConsoleLog("Switch Vulkan instance creation failed");
+            return false;
+        }
+        if (!krkrsdl3::SwitchCreateVulkanSurface(instance_, &surface_))
+        {
+            TVPConsoleLog("Switch Vulkan VI surface creation failed");
+            vkDestroyInstance(instance_, nullptr);
+            return false;
+        }
+#else
         //vulkan需要SDL3提供inst和surface
         uint32_t extensionCount = 0;
         const char* const* extensionNames = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
@@ -159,7 +270,6 @@ static bool TVPInitRenderBackend()
         createInfo.enabledExtensionCount = (uint32_t)extensions.size();
         createInfo.ppEnabledExtensionNames = extensions.data();
         //inst
-        VkInstance instance_ = VK_NULL_HANDLE;
         VkResult result = vkCreateInstance(&createInfo, nullptr, &instance_);
         if (result != VK_SUCCESS)
         {
@@ -168,12 +278,12 @@ static bool TVPInitRenderBackend()
             return false;
         }
         // surface
-        VkSurfaceKHR surface_ = VK_NULL_HANDLE;
         if (!SDL_Vulkan_CreateSurface(tvp_window, instance_, nullptr, &surface_))
         {
             TVPConsoleLog("Vulkan surface creation failed: %s", SDL_GetError());
             return false;
         }
+#endif
         // 初始化
         krkrsdl3::iTVPRenderBackend* backend =
             krkrsdl3::CreateVulkanRenderBackend(instance_, surface_);
@@ -207,32 +317,6 @@ static bool TVPInitRenderBackend()
 #include <cstring>
 #include <string>
 
-static bool load_fallback_target_from_txt(const char* txt_path, std::string& out_path) {
-    std::FILE* fp = std::fopen(txt_path, "r");
-    if (!fp) return false;
-    char buf[1024];
-    bool found = false;
-    while (std::fgets(buf, sizeof(buf), fp)) {
-        std::string line(buf);
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
-            line.pop_back();
-        }
-        size_t first = line.find_first_not_of(" \t");
-        if (first == std::string::npos) continue;
-        line = line.substr(first);
-        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
-            line = line.substr(1, line.size() - 2);
-        }
-        if (!line.empty()) {
-            out_path = line;
-            found = true;
-            break;
-        }
-    }
-    std::fclose(fp);
-    return found;
-}
-
 #ifdef _KRKRSDL3_SWITCH
 static void openAllConnectedGamepads() {
     int gpCount = 0;
@@ -256,6 +340,9 @@ static void openAllConnectedGamepads() {
 }
 #endif
 
+// FPS 叠加层开关：选择器设置页写入 ini，启动时在这里应用（游戏内 Y 键仍可临时切换）
+bool g_showFpsOverlay = true;
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
     krkrsdl3::TVPAutoTestSetup();
@@ -275,26 +362,41 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
         return SDL_APP_FAILURE;
     }
 
-    // exeName gameNamey args; fallback to sdmc:/krkrsdl3_target.txt or built-in launcher
+    // exeName gamePath [额外选项...]
+    //   - Switch 无参数启动时进内置选择器（配置存 sdmc:/krkrsdl3.ini）
+    //   - 其他平台/带参数时直接用命令行给的路径
     std::string fallback_arg0;
     std::string fallback_arg1;
-    char* fallback_argv[3] = { nullptr, nullptr, nullptr };
+    std::string fallback_arg2; // 选填的 -render=xxx
+    std::string fallback_arg3;
+    char* fallback_argv[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
     int eff_argc = argc;
     char** eff_argv = argv;
+
+#ifdef _KRKRSDL3_SWITCH
+    // 先读 ini：FPS 开关对带参数启动（nxlink）也生效；
+    // 路径与渲染后端在选择器分支里再消费。
+    krkrsdl3::SwitchConfig cfg = krkrsdl3::LoadSwitchConfig();
+    g_showFpsOverlay = cfg.show_fps;
+    SDL_Log("[CONFIG] renderer=%s fps=%d last_target=%s",
+            cfg.renderer.c_str(), (int)cfg.show_fps, cfg.last_target.c_str());
+#endif
 
     if (argc < 2 || !argv || !argv[1] || argv[1][0] == '\0')
     {
         bool resolved = false;
-        if (load_fallback_target_from_txt("sdmc:/krkrsdl3_target.txt", fallback_arg1))
-        {
-            resolved = true;
-            SDL_Log("[FALLBACK] Loaded target from sdmc:/krkrsdl3_target.txt: %s", fallback_arg1.c_str());
-        }
 #ifdef _KRKRSDL3_SWITCH
-        else if (krkrsdl3::RunSwitchGameLauncher(fallback_arg1))
+        // 同一个 NRO 内置选择器：路径与渲染后端都存在 ini 里，
+        // 原来的 sdmc:/krkrsdl3_target.txt 通道已经废弃，不再读取。
+        if (krkrsdl3::RunSwitchGameLauncher(fallback_arg1, cfg))
         {
             resolved = true;
-            SDL_Log("[LAUNCHER] Selected target: %s", fallback_arg1.c_str());
+            g_showFpsOverlay = cfg.show_fps;
+            SDL_Log("[LAUNCHER] Selected target: %s renderer=%s fps=%d",
+                    fallback_arg1.c_str(), cfg.renderer.c_str(), (int)cfg.show_fps);
+            // ini 里的渲染后端作为默认值传给游戏（命令行显式 -render 仍然优先）
+            if (!cfg.renderer.empty() && cfg.renderer != "auto")
+                fallback_arg2 = "-render=" + cfg.renderer;
         }
         else
         {
@@ -310,6 +412,11 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
             fallback_argv[0] = fallback_arg0.data();
             fallback_argv[1] = fallback_arg1.data();
             eff_argc = 2;
+            if (!fallback_arg2.empty())
+            {
+                fallback_argv[2] = fallback_arg2.data();
+                eff_argc = 3;
+            }
             eff_argv = fallback_argv;
         }
         else
@@ -328,8 +435,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
             return SDL_APP_FAILURE;
         }
         SDL_Log("[DEBUG] Step 2: TVPParseArguments OK, renderer=%s", TVPSettings.renderer.c_str());
-    }
-    catch (const eTJSError& e)
+    }    catch (const eTJSError& e)
     {
         SDL_Log("[CRASH] TVPParseArguments eTJSError: %s", e.GetMessage().AsStdString().c_str());
         return SDL_APP_FAILURE;
@@ -344,6 +450,24 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
         SDL_Log("[CRASH] TVPParseArguments unknown exception!");
         return SDL_APP_FAILURE;
     }
+
+#if defined(_KRKRSDL3_SWITCH)
+    // Vulkan 专用图层必须在 SDL 建窗口（进而加载 EGL、占用默认 NWindow）
+    // 之前创建，否则 viOpenDisplay 会被 vi 服务拒绝、nwindowSetDimensions
+    // 也会因为 EGL 已注册缓冲而失败（导致 swapchain 返回 -3）。
+    if (TVPSettings.renderer == "vulkan")
+    {
+        // 内置选择器刚在同一个进程里用 SDL/EGL 画过一屏，默认 NWindow 上
+        // 还留着它注册的显示缓冲；先显式还回去，否则 nwindowSetDimensions
+        // 失败 → NVK swapchain 直接返回 -3。
+        krkrsdl3::SwitchReclaimDefaultWindow();
+        if (!krkrsdl3::SwitchVulkanPrepareWindow())
+        {
+            SDL_Log("[SWITCH-VK] prepare failed, falling back to opengl");
+            TVPSettings.renderer = "opengl";
+        }
+    }
+#endif
 
     SDL_Log("[DEBUG] Step 4: TVPCreateWindowForBackend(%s)...", TVPSettings.renderer.c_str());
     if (!TVPCreateWindowForBackend(TVPSettings.renderer))
@@ -366,8 +490,16 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
             return SDL_APP_FAILURE;
     }
 
-    // 初始化时不显示
-    SDL_HideWindow(tvp_window);
+    // 初始化时不显示（Switch+Vulkan 无 SDL 窗口，跳过）
+    if (tvp_window)
+        SDL_HideWindow(tvp_window);
+
+#ifdef _KRKRSDL3_SWITCH
+    // Vulkan 已就绪：启动独立呈现线程（~60Hz），让逻辑帧长不再决定光标/呈现节奏。
+    // 自动测试需要确定性帧，保持单线程呈现。
+    if (TVPSettings.renderer == "vulkan" && !krkrsdl3::TVPAutoTestActive())
+        StartPresentThread();
+#endif
 
     SDL_Log("[DEBUG] Init video/renderer done, starting Application...");
     try
@@ -406,7 +538,7 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     //    ShowWindow(GetConsoleWindow(), SW_HIDE);
 #endif
 #endif
-    if (!krkrsdl3::TVPAutoTestOffscreen())
+    if (!krkrsdl3::TVPAutoTestOffscreen() && tvp_window)
         SDL_ShowWindow(tvp_window);
 #ifdef _KRKRSDL3_SWITCH
     openAllConnectedGamepads();
@@ -565,7 +697,7 @@ void handleFingerDown(const SDL_TouchFingerEvent& e)
         // 三击->菜单
         _state = STATE_MENU;
         int windowWidth, windowHeight;
-        SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+        TVPShimWindowSize(&windowWidth, &windowHeight);
         int pixelX = static_cast<int>(f.x * windowWidth);
         int pixelY = static_cast<int>(f.y * windowHeight);
         TVPInvokeMenu(pixelX, pixelY);
@@ -597,7 +729,7 @@ void handleFingerUp(const SDL_TouchFingerEvent& e)
                 sendMouseMotion(f.x, f.y);
 
                 int windowWidth, windowHeight;
-                SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+                TVPShimWindowSize(&windowWidth, &windowHeight);
                 float dx = (e.x - f.startX) * windowWidth;
                 float dy = (e.y - f.startY) * windowHeight;
                 bool isClick = !f.dragMoved &&
@@ -685,7 +817,7 @@ void handleFingerMotion(const SDL_TouchFingerEvent& e)
         f.y = e.y;
 
         int windowWidth, windowHeight;
-        SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+        TVPShimWindowSize(&windowWidth, &windowHeight);
 
         float avgX = 0.0f, avgY = 0.0f;
         for (auto& kv : fingers)
@@ -731,7 +863,7 @@ void handleFingerMotion(const SDL_TouchFingerEvent& e)
     }
 
     int windowWidth, windowHeight;
-    SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    TVPShimWindowSize(&windowWidth, &windowHeight);
     float moveDx = (e.x - f.startX) * windowWidth;
     float moveDy = (e.y - f.startY) * windowHeight;
     float moveDist2 = moveDx * moveDx + moveDy * moveDy;
@@ -786,7 +918,7 @@ void handleFingerMotion(const SDL_TouchFingerEvent& e)
 void sendMouseEvent(int button, int eventType, float pX, float pY, bool generateClick)
 {
     int windowWidth = 0, windowHeight = 0;
-    SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    TVPShimWindowSize(&windowWidth, &windowHeight);
     if (windowWidth <= 0) windowWidth = TVPSettings.window_width;
     if (windowHeight <= 0) windowHeight = TVPSettings.window_height;
     int pixelX = static_cast<int>(pX * windowWidth);
@@ -827,7 +959,7 @@ void sendMouseEvent(int button, int eventType, float pX, float pY, bool generate
 void sendMouseMotion(float pX, float pY)
 {
     int windowWidth = 0, windowHeight = 0;
-    SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    TVPShimWindowSize(&windowWidth, &windowHeight);
     if (windowWidth <= 0) windowWidth = TVPSettings.window_width;
     if (windowHeight <= 0) windowHeight = TVPSettings.window_height;
     int pixelX = static_cast<int>(pX * windowWidth);
@@ -838,7 +970,7 @@ void sendMouseMotion(float pX, float pY)
 void sendMouseScroll(int dx, int dy, float pX, float pY)
 {
     int windowWidth, windowHeight;
-    SDL_GetWindowSize(tvp_window, &windowWidth, &windowHeight);
+    TVPShimWindowSize(&windowWidth, &windowHeight);
     int pixelX = static_cast<int>(pX * windowWidth);
     int pixelY = static_cast<int>(pY * windowHeight);
     krkrsdl3::KRKR_Trig_MouseScroll(dx, dy, pixelX, pixelY);
@@ -859,6 +991,9 @@ namespace {
 constexpr float STICK_DEADZONE = 0.15f;
 constexpr float STICK_CURSOR_SPEED = 0.55f;
 constexpr Uint64 STICK_SCROLL_INTERVAL_MS = 110;
+// 单帧位移上限（屏宽/高的比例）。满偏 60fps 时本来只有 ~0.009，
+// 留一倍多冗余；任何一次满偏尖峰读数都走不出这一步。
+constexpr float STICK_MAX_STEP = 0.015f;
 
 
 
@@ -868,23 +1003,132 @@ float g_stickCursorY = 0.5f;
 float g_leftStickX = 0.0f;
 float g_leftStickY = 0.0f;
 float g_rightStickY = 0.0f;
+// 最近一次采样到的原始值（仅用于诊断日志）
+Sint16 g_lastRawLX = 0;
+Sint16 g_lastRawLY = 0;
+Sint16 g_lastRawRX = 0;
+Sint16 g_lastRawRY = 0;
 Uint64 g_lastStickTickMs = 0;
 Uint64 g_lastScrollTickMs = 0;
 bool g_stickLeftDown = false;
 bool g_stickRightDown = false;
 bool g_stickCtrlDown = false;
 
-inline float applyDeadzone(Sint16 raw) {
-    float norm = static_cast<float>(raw) / 32767.0f;
-    if (norm < -1.0f) norm = -1.0f;
-    if (norm > 1.0f) norm = 1.0f;
-    float mag = norm < 0.0f ? -norm : norm;
-    if (mag <= STICK_DEADZONE) return 0.0f;
-    float sign = norm < 0.0f ? -1.0f : 1.0f;
-    return sign * ((mag - STICK_DEADZONE) / (1.0f - STICK_DEADZONE));
+// ---- 呈现线程 / 光标输入跨线程交接 ----
+// 光标位置与 overlay 绘制由呈现线程以 ~60Hz 推进；但 sendMouseMotion /
+// sendMouseScroll 最终会进入 TJS 引擎（KRKR_Trig_MouseMove/Scroll），
+// 那里不是线程安全的。因此呈现线程只把"最新坐标"写进原子变量，
+// 由主线程在每帧 SDL_AppIterate 里取走并派发（只保留最新一份，天然合并，
+// 不会在逻辑卡顿时积压成一大串跳跃事件）。
+std::thread g_presentThread;
+std::atomic<bool> g_presentThreadRun{false};
+bool g_presentThreadStarted = false;
+
+std::atomic<bool> g_stickMousePending{false};
+std::atomic<float> g_stickMouseX{0.5f};
+std::atomic<float> g_stickMouseY{0.5f};
+std::atomic<int> g_stickScrollPending{0};
+
+// SDL 的 Switch 后端会把 8 个 Npad 都枚举成 gamepad/joystick，且同一个物理手柄
+// 同时产生 joystick 与 gamepad 两套轴事件。旧实现让所有这些事件都往
+// g_leftStickX/Y 里写，值会被"最后到达的那一路"覆盖 → 光标自己滑动。
+// 这里固定只轮询第一个已打开的 gamepad，轴状态每帧主动读取，不再依赖事件。
+SDL_Gamepad* g_primaryGamepad = nullptr;
+SDL_JoystickID g_primaryGamepadId = 0;
+
+// 径向死区：按 (x,y) 合成矢量的幅值判定 15%，而不是逐轴各判 15%。
+// 逐轴死区在 45° 斜推时实际死区会放大到约 21%，且小幅度斜推会出现
+// "只出一个轴"的顿感；径向死区是手柄的标准做法：幅值低于阈值整体归零，
+// 高于阈值时把 (mag-dz)/(1-dz) 重新映射回 0..1，保证离开死区起步平滑、
+// 全推仍能跑到满速。
+inline void applyDeadzone2D(Sint16 rawX, Sint16 rawY, float& outX, float& outY) {
+    float x = static_cast<float>(rawX) / 32767.0f;
+    float y = static_cast<float>(rawY) / 32767.0f;
+    float mag = sqrtf(x * x + y * y);
+    if (mag <= STICK_DEADZONE) {
+        outX = 0.0f;
+        outY = 0.0f;
+        return;
+    }
+    if (mag > 1.0f) {
+        // 斜推时合成幅值可超过 1（两个轴同时满偏），先钳到单位圆再做方向分解
+        x /= mag;
+        y /= mag;
+        mag = 1.0f;
+    }
+    float scale = ((mag - STICK_DEADZONE) / (1.0f - STICK_DEADZONE)) / mag;
+    outX = x * scale;
+    outY = y * scale;
+}
+
+// 每帧（主线程）主动读取主手柄的轴状态。
+// SDL 的 Switch 后端把 8 个 Npad 都枚举成 gamepad，SDL_GetGamepadAxis 对某个
+// 句柄可能读不到真实摇杆（实测恒为 0）；改为直接问 libnx 要硬件状态，
+// 与 Kirikiroid2-NX2 的做法一致，不存在实例歧义。
+void pollStickAxes()
+{
+    static PadState pad;
+    static bool inited = false;
+    if (!inited)
+    {
+        padInitializeDefault(&pad);
+        padUpdate(&pad);
+        inited = true;
+        SDL_Log("[STICK] libnx pad polling (connected=%d)", (int)padIsConnected(&pad));
+    }
+    padUpdate(&pad);
+    if (!padIsConnected(&pad))
+    {
+        g_leftStickX = g_leftStickY = g_rightStickY = 0.0f;
+        return;
+    }
+    const HidAnalogStickState L = padGetStickPos(&pad, 0);
+    const HidAnalogStickState R = padGetStickPos(&pad, 1);
+    g_lastRawLX = (Sint16)L.x;
+    g_lastRawLY = (Sint16)L.y;
+    g_lastRawRX = (Sint16)R.x;
+    g_lastRawRY = (Sint16)R.y;
+    float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+    applyDeadzone2D(g_lastRawLX, g_lastRawLY, lx, ly);
+    applyDeadzone2D(g_lastRawRX, g_lastRawRY, rx, ry);
+    // libnx 的摇杆 Y 轴正方向是"上"，而光标用的是屏幕坐标（向下为正）。
+    // 这里统一取反，让 g_*StickY 与屏幕坐标同向，上下就不会反。
+    g_leftStickX = lx;
+    g_leftStickY = -ly;
+    g_rightStickY = -ry;
+
+    // 方向自检：推杆时每 300ms 打一条，便于在实机上确认"上"就是"上"。
+    static Uint64 lastDbgMs = 0;
+    static Uint64 lastRestMs = 0;
+    Uint64 nowDbg = SDL_GetTicks();
+    if ((lx != 0.0f || ly != 0.0f) && (nowDbg - lastDbgMs) >= 300) {
+        lastDbgMs = nowDbg;
+        SDL_Log("[STICK] rawL=(%d,%d) -> x=%.2f yScreen=%.2f dz=%.0f%%",
+                (int)L.x, (int)L.y, lx, -ly, STICK_DEADZONE * 100.0f);
+    }
+    // 静止时的原始值：摇杆中位偏置（"残值"来源）只能从这里看出来。
+    if (lx == 0.0f && ly == 0.0f && (nowDbg - lastRestMs) >= 2000) {
+        lastRestMs = nowDbg;
+        SDL_Log("[STICK] rest rawL=(%d,%d) mag=%.3f dz=%.0f%%",
+                (int)g_lastRawLX, (int)g_lastRawLY,
+                sqrtf((float)g_lastRawLX * (float)g_lastRawLX +
+                      (float)g_lastRawLY * (float)g_lastRawLY) / 32767.0f,
+                STICK_DEADZONE * 100.0f);
+    }
+
+    if (g_leftStickX != 0.0f || g_leftStickY != 0.0f)
+        g_stickCursorVisible = true;
 }
 
 inline void updateStickCursor(Uint64 nowMs) {
+    // 采样放在本函数（呈现线程）开头，而不是主线程每帧：
+    // 以前 padGetStickPos 挂在主线程的 SDL_AppIterate 里，TJS 读盘/加载一卡
+    // 就是 600ms，这期间采样停了、g_leftStickX/Y 还保留着"松开前那一刻"的
+    // 旧值，而呈现线程仍按 60Hz 继续积分 —— 光标就会沿着最后那个方向
+    // （纯横、纯纵或 45°）一直滑出一大段，看着就像摇杆有残值。
+    // 移到呈现线程后，采样与积分同线程同节奏，逻辑线程卡多久都不再影响它。
+    pollStickAxes();
+
     if (g_lastStickTickMs == 0) {
         g_lastStickTickMs = nowMs;
         return;
@@ -892,11 +1136,30 @@ inline void updateStickCursor(Uint64 nowMs) {
     float dt = static_cast<float>(nowMs - g_lastStickTickMs) / 1000.0f;
     g_lastStickTickMs = nowMs;
     if (dt <= 0.0f) return;
-    if (dt > 0.05f) dt = 0.05f;
+    if (dt > 0.1f) {
+        // 呈现线程被合成器锁卡住（实测最长 1.2s）：这一帧不追进度，
+        // 时间基准已经对齐，恢复瞬间不会补一大步。
+        return;
+    }
+    // 30fps 封顶：呈现线程偶发 40~50ms 一帧时，若按真实 dt 积分，
+    // 满偏会一步走 0.027（1280 宽下 35px），肉眼看就是"窜一下"。
+    if (dt > 0.033f) dt = 0.033f;
 
     if (g_stickCursorVisible && (g_leftStickX != 0.0f || g_leftStickY != 0.0f)) {
-        float nextX = g_stickCursorX + g_leftStickX * STICK_CURSOR_SPEED * dt;
-        float nextY = g_stickCursorY + g_leftStickY * STICK_CURSOR_SPEED * dt;
+        float stepX = g_leftStickX * STICK_CURSOR_SPEED * dt;
+        float stepY = g_leftStickY * STICK_CURSOR_SPEED * dt;
+        float stepMag = sqrtf(stepX * stepX + stepY * stepY);
+        if (stepMag > STICK_MAX_STEP) {
+            // 正常满偏 60fps 远达不到这个量；能到这里说明有一次异常读数
+            SDL_Log("[STICK-JUMP] clipped step=%.4f dir=(%.2f,%.2f) dt=%.3f raw=(%d,%d)",
+                    stepMag, g_leftStickX, g_leftStickY, dt,
+                    (int)g_lastRawLX, (int)g_lastRawLY);
+            float k = STICK_MAX_STEP / stepMag;
+            stepX *= k;
+            stepY *= k;
+        }
+        float nextX = g_stickCursorX + stepX;
+        float nextY = g_stickCursorY + stepY;
         if (nextX < 0.0f) nextX = 0.0f;
         if (nextX > 1.0f) nextX = 1.0f;
         if (nextY < 0.0f) nextY = 0.0f;
@@ -906,21 +1169,214 @@ inline void updateStickCursor(Uint64 nowMs) {
         if ((dx * dx + dy * dy) >= (0.002f * 0.002f)) {
             g_stickCursorX = nextX;
             g_stickCursorY = nextY;
-            sendMouseMotion(g_stickCursorX, g_stickCursorY);
+            if (!g_presentThreadStarted)
+            {
+                // 单线程路径：本函数就在主线程上，可直接派发
+                sendMouseMotion(g_stickCursorX, g_stickCursorY);
+            }
+            else
+            {
+                // 呈现线程：只存最新坐标，由主线程每帧取走（见 flushStickCursorInput）
+                g_stickMouseX.store(g_stickCursorX, std::memory_order_relaxed);
+                g_stickMouseY.store(g_stickCursorY, std::memory_order_relaxed);
+                g_stickMousePending.store(true, std::memory_order_release);
+            }
         }
     }
 
     if (g_rightStickY != 0.0f && (nowMs - g_lastScrollTickMs >= STICK_SCROLL_INTERVAL_MS)) {
         int dy = (g_rightStickY < 0.0f) ? 1 : -1;
-        sendMouseScroll(0, dy, g_stickCursorX, g_stickCursorY);
+        if (!g_presentThreadStarted)
+            sendMouseScroll(0, dy, g_stickCursorX, g_stickCursorY);
+        else
+            g_stickScrollPending.store(dy, std::memory_order_relaxed);
         g_lastScrollTickMs = nowMs;
     }
+}
+
+// 由主线程在每帧调用：把呈现线程攒下的光标输入派发进 TJS（合并为最新一份）。
+void flushStickCursorInput()
+{
+    if (!g_presentThreadStarted)
+        return;
+    if (g_stickMousePending.exchange(false, std::memory_order_acquire))
+        sendMouseMotion(g_stickMouseX.load(std::memory_order_relaxed),
+                        g_stickMouseY.load(std::memory_order_relaxed));
+    const int dy = g_stickScrollPending.exchange(0, std::memory_order_relaxed);
+    if (dy)
+        sendMouseScroll(0, dy, g_stickMouseX.load(std::memory_order_relaxed),
+                        g_stickMouseY.load(std::memory_order_relaxed));
+}
+
+// ---- 虚拟光标位图：与 Kirikiroid2-NX2 用同一份 Res/default.cur 资产 ----
+struct TVPCursorBitmap
+{
+    bool tried = false;
+    bool ok = false;
+    int w = 0, h = 0, hotX = 0, hotY = 0;
+    std::vector<uint8_t> rgba;
+    void* tex = nullptr;           // 后端覆盖层贴图
+    const void* texOwner = nullptr; // 所属后端；后端重建后重新创建
+};
+TVPCursorBitmap g_cursorBmp;
+
+inline uint32_t CurRdU32(const uint8_t* p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// 解析 Windows .cur（ICONDIR type=2）。只处理 32bpp 无压缩位图——default.cur 即此形态。
+// 语义对齐 NK2 的 TVPLoadCursorCUR：位图自下而上、AND 掩码为 1 表示透明、
+// 自带 alpha 全 0 的光标由掩码补成不透明。
+bool TVPLoadCursorCur(const uint8_t* d, size_t len, TVPCursorBitmap& out)
+{
+    if (!d || len < 22)
+        return false;
+    const uint16_t reserved = (uint16_t)(d[0] | (d[1] << 8));
+    const uint16_t type = (uint16_t)(d[2] | (d[3] << 8));
+    const uint16_t count = (uint16_t)(d[4] | (d[5] << 8));
+    if (reserved != 0 || type != 2 || count == 0)
+        return false;
+    if (6 + (size_t)count * 16 > len)
+        return false;
+
+    int best = 0;
+    int bestArea = -1;
+    for (int i = 0; i < (int)count; ++i)
+    {
+        const uint8_t* e = d + 6 + i * 16;
+        const int w = e[0] ? e[0] : 256;
+        const int h = e[1] ? e[1] : 256;
+        if (w * h > bestArea)
+        {
+            bestArea = w * h;
+            best = i;
+        }
+    }
+
+    const uint8_t* e = d + 6 + best * 16;
+    const int hotX = (int)(e[4] | (e[5] << 8));
+    const int hotY = (int)(e[6] | (e[7] << 8));
+    const uint32_t imgOff = CurRdU32(e + 12);
+    if ((size_t)imgOff + 40 > len)
+        return false;
+
+    const uint8_t* bmp = d + imgOff;
+    const uint32_t hdrSize = CurRdU32(bmp + 0);
+    const int32_t bmpW = (int32_t)CurRdU32(bmp + 4);
+    const int32_t bmpH = (int32_t)CurRdU32(bmp + 8); // 含 AND 掩码，实际高度为其一半
+    const uint16_t bitCount = (uint16_t)(bmp[14] | (bmp[15] << 8));
+    const uint32_t compression = CurRdU32(bmp + 16);
+    if (hdrSize != 40 || compression != 0 || bitCount != 32)
+        return false;
+
+    const int w = (int)bmpW;
+    const int h = (int)(bmpH / 2);
+    if (w <= 0 || h <= 0)
+        return false;
+
+    const size_t xorBytes = (size_t)w * (size_t)h * 4;
+    const size_t maskPitch = ((((size_t)w + 7) / 8) + 3) / 4 * 4;
+    const size_t maskBytes = maskPitch * (size_t)h;
+    if ((size_t)imgOff + 40 + xorBytes + maskBytes > len)
+        return false;
+
+    const uint8_t* xorPix = bmp + 40;
+    const uint8_t* mask = xorPix + xorBytes;
+
+    out.rgba.assign((size_t)w * (size_t)h * 4, 0);
+    for (int y = 0; y < h; ++y)
+    {
+        const int sy = h - 1 - y; // 位图自下而上
+        const uint8_t* src = xorPix + (size_t)sy * (size_t)w * 4;
+        const uint8_t* mrow = mask + (size_t)sy * maskPitch;
+        uint8_t* dst = out.rgba.data() + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; ++x)
+        {
+            const uint8_t b = src[x * 4 + 0];
+            const uint8_t g = src[x * 4 + 1];
+            const uint8_t r = src[x * 4 + 2];
+            uint8_t a = src[x * 4 + 3];
+            const bool masked = ((mrow[x >> 3] >> (7 - (x & 7))) & 1) != 0;
+            if (masked)
+                a = 0; // AND 掩码为 1 -> 透明
+            else if (a == 0)
+                a = 255; // 无 alpha 的光标由掩码决定不透明
+            dst[x * 4 + 0] = r;
+            dst[x * 4 + 1] = g;
+            dst[x * 4 + 2] = b;
+            dst[x * 4 + 3] = a;
+        }
+    }
+
+    out.w = w;
+    out.h = h;
+    out.hotX = hotX;
+    out.hotY = hotY;
+    out.ok = true;
+    return true;
+}
+
+bool TVPLoadCursorAsset()
+{
+    if (g_cursorBmp.tried)
+        return g_cursorBmp.ok;
+    g_cursorBmp.tried = true;
+
+    tTVPMemoryStream* st = GetResourceStream("default.cur");
+    if (!st)
+    {
+        SDL_Log("[CURSOR] default.cur not found, fallback to cross cursor");
+        return false;
+    }
+    const bool ok = TVPLoadCursorCur((const uint8_t*)st->GetInternalBuffer(),
+                                    (size_t)st->GetSize(), g_cursorBmp);
+    delete st;
+    if (!ok)
+    {
+        SDL_Log("[CURSOR] default.cur parse failed, fallback to cross cursor");
+        return false;
+    }
+    SDL_Log("[CURSOR] default.cur loaded: %dx%d hotspot=(%d,%d)",
+            g_cursorBmp.w, g_cursorBmp.h, g_cursorBmp.hotX, g_cursorBmp.hotY);
+    return true;
+}
+
+// 用后端覆盖层位图绘制光标（(px,py) 为热点位置）
+bool TVPDrawCursorImage(int px, int py)
+{
+    if (!TVPLoadCursorAsset())
+        return false;
+    krkrsdl3::iTVPRenderBackend* be = krkrsdl3::TVPGetRenderBackend();
+    if (!be)
+        return false;
+
+    if (g_cursorBmp.texOwner != be)
+    {
+        g_cursorBmp.tex = be->OverlayImageCreate(g_cursorBmp.rgba.data(),
+                                                 g_cursorBmp.w, g_cursorBmp.h);
+        g_cursorBmp.texOwner = be;
+        if (!g_cursorBmp.tex)
+        {
+            SDL_Log("[CURSOR] overlay image create failed, fallback to cross cursor");
+            return false;
+        }
+    }
+
+    be->OverlayImageDraw(g_cursorBmp.tex,
+                         (float)(px - g_cursorBmp.hotX), (float)(py - g_cursorBmp.hotY),
+                         (float)g_cursorBmp.w, (float)g_cursorBmp.h);
+    return true;
 }
 
 inline void drawGlCursorRect(int cx, int cy, int w, int h, int winH, float r, float g, float b) {
     if (w <= 0 || h <= 0) return;
     int x0 = cx - w / 2;
     int y0 = cy - h / 2;
+    if (TVPUseBackendOverlay()) {
+        krkrsdl3::TVPGetRenderBackend()->OverlayRect((float)x0, (float)y0, (float)w, (float)h, r, g, b, 1.0f);
+        return;
+    }
     int glY = winH - (y0 + h);
     glScissor(x0, glY, w, h);
     glClearColor(r, g, b, 1.0f);
@@ -945,13 +1401,24 @@ inline void hideStickCursorOnTouch() {
 inline void renderStickCursor() {
     if (!g_stickCursorVisible) return;
     int winW = 0, winH = 0;
-    SDL_GetWindowSize(tvp_window, &winW, &winH);
+    TVPShimWindowSize(&winW, &winH);
     if (winW <= 0) winW = TVPSettings.window_width;
     if (winH <= 0) winH = TVPSettings.window_height;
     if (winW <= 0 || winH <= 0) return;
 
     int px = static_cast<int>(g_stickCursorX * static_cast<float>(winW));
     int py = static_cast<int>(g_stickCursorY * static_cast<float>(winH));
+
+    // Vulkan：优先用 default.cur 位图（与 Kirikiroid2-NX2 同一份资产）
+    if (TVPUseBackendOverlay()) {
+        if (TVPDrawCursorImage(px, py))
+            return;
+        drawGlCursorRect(px, py, 24, 6, winH, 1.0f, 1.0f, 1.0f);
+        drawGlCursorRect(px, py, 6, 24, winH, 1.0f, 1.0f, 1.0f);
+        drawGlCursorRect(px, py, 18, 2, winH, 0.05f, 0.05f, 0.05f);
+        drawGlCursorRect(px, py, 2, 18, winH, 0.05f, 0.05f, 0.05f);
+        return;
+    }
 
     if (tvp_glContext) {
         GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
@@ -996,40 +1463,25 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
         case SDL_EVENT_GAMEPAD_ADDED:
         {
             SDL_Gamepad* gp = SDL_OpenGamepad(event->gdevice.which);
+            // 只认第一个：Switch 后端会枚举 8 个 Npad，全接收会让轴值互相覆盖
+            if (!g_primaryGamepad && gp)
+            {
+                g_primaryGamepad = gp;
+                g_primaryGamepadId = event->gdevice.which;
+                SDL_Log("[SWITCH_PAD] primary gamepad = %u (axis polling)", (unsigned)g_primaryGamepadId);
+            }
             SDL_Log("[SWITCH_PAD] added which=%u ok=%d", (unsigned)event->gdevice.which, gp != nullptr);
             break;
         }
         case SDL_EVENT_JOYSTICK_AXIS_MOTION:
-        {
-            float v = applyDeadzone(event->jaxis.value);
-            if (event->jaxis.axis == 0) {
-                g_leftStickX = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            } else if (event->jaxis.axis == 1) {
-                g_leftStickY = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            } else if (event->jaxis.axis == 3) {
-                g_rightStickY = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            }
+            // 轴状态统一由 pollStickAxes() 每帧轮询主手柄获得。
+            // 这里若也写 g_leftStickX/Y，会与 gamepad 事件、以及其他 Npad 实例
+            // 互相覆盖，导致光标自行滑动。
             break;
-        }
 
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        {
-            float v = applyDeadzone(event->gaxis.value);
-            if (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
-                g_leftStickX = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            } else if (event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
-                g_leftStickY = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            } else if (event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY) {
-                g_rightStickY = v;
-                if (v != 0.0f) g_stickCursorVisible = true;
-            }
+            // 同上：不在此更新轴值。
             break;
-        }
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
         {
@@ -1098,7 +1550,8 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
             if (event->key.scancode == SDL_SCANCODE_F1)
             {
                 int x = 0, y = 0;
-                SDL_GetWindowPosition(tvp_window, &x, &y);
+                if (tvp_window)
+                    SDL_GetWindowPosition(tvp_window, &x, &y);
                 TVPInvokeMenu(x, y);
                 break;
             }
@@ -1258,6 +1711,78 @@ static void OnSwitchNativeTouch(uint64_t id, float x, float y, int type)
     else if (type == 3)
         handleFingerUp(fe);
 }
+//---------------------------------------------------------------------------
+// 独立呈现线程（Vulkan 路径）
+//
+// 主循环原本是"逻辑驱动"的：Application->Run() 每帧要推进多少 KAG 指令由
+// 脚本决定（快进时单帧上百 ms），而 TVPRenderOnce 内部的 vkWaitForFences +
+// vkAcquireNextImageKHR 还要等 vsync。两者串在同一个循环里，于是"逻辑越慢 →
+// 呈现越慢 → 光标一跳一跳"。
+//
+// 拆开之后：逻辑线程只做合成与上传（不再被 GPU/vsync 等待拖住），呈现线程
+// 固定 ~60Hz 把最近一帧重新贴上去并推进光标。代价是所有后端调用必须串行化，
+// 这部分由合成器全局递归锁（tTVPCompositorLock）覆盖；光标输入则由
+// flushStickCursorInput() 交回主线程派发（TJS 非线程安全）。
+// 线程状态变量定义在上方的匿名 namespace 里。
+static void PresentThreadMain()
+{
+    uint64_t nextTick = SDL_GetTicks();
+    uint64_t accMs = 0, maxMs = 0;
+    int frames = 0;
+    while (g_presentThreadRun.load(std::memory_order_relaxed))
+    {
+        const uint64_t t0 = SDL_GetTicks();
+        // 光标按真实时间推进：即使逻辑线程卡住，光标也照常移动
+        updateStickCursor(SDL_GetTicks());
+
+        int w = 1280, h = 720;
+        TVPShimWindowSize(&w, &h);
+        krkrsdl3::TVPRenderOnce(w, h);
+
+        // 呈现线程自身的帧耗时：包含等合成器锁（主线程读写盘/加载时会长时间持锁）
+        const uint64_t costMs = SDL_GetTicks() - t0;
+        accMs += costMs;
+        if (costMs > maxMs)
+            maxMs = costMs;
+        if (++frames >= 300)
+        {
+            SDL_Log("[PRESENT] frame avg=%llums max=%llums over %d  cursor=(%.3f,%.3f)",
+                    (unsigned long long)(accMs / 300), (unsigned long long)maxMs, frames,
+                    (double)g_stickCursorX, (double)g_stickCursorY);
+            accMs = maxMs = 0;
+            frames = 0;
+        }
+
+        // ~60Hz 节拍；TVPRenderOnce 内部等 vsync 时耗时会超过 16ms，此时不追帧
+        const uint64_t now = SDL_GetTicks();
+        nextTick += 16;
+        if (nextTick <= now)
+            nextTick = now;
+        else
+            SDL_Delay((Uint32)(nextTick - now));
+    }
+}
+
+static void StartPresentThread()
+{
+    if (g_presentThreadStarted)
+        return;
+    g_presentThreadStarted = true;
+    g_presentThreadRun.store(true, std::memory_order_relaxed);
+    g_presentThread = std::thread(PresentThreadMain);
+    SDL_Log("[PRESENT] dedicated present thread started (~60Hz)");
+}
+
+static void StopPresentThread()
+{
+    if (!g_presentThreadStarted)
+        return;
+    g_presentThreadRun.store(false, std::memory_order_relaxed);
+    if (g_presentThread.joinable())
+        g_presentThread.join();
+    g_presentThreadStarted = false;
+    SDL_Log("[PRESENT] dedicated present thread stopped");
+}
 #endif
 
 SDL_AppResult SDL_AppIterate(void* appstate)
@@ -1268,16 +1793,80 @@ SDL_AppResult SDL_AppIterate(void* appstate)
 #endif
 #ifdef _KRKRSDL3_SWITCH
     SwitchPumpNativeTouch(OnSwitchNativeTouch);
+    // 轴状态由 updateStickCursor() 在呈现线程里每帧采样并积分（见该函数注释），
+    // 这里不再重复采样，避免两处 padUpdate 互相覆盖、也避免逻辑卡顿期间
+    // 采样停摆导致光标按旧值继续滑行。
+    // 呈现线程只更新光标坐标，实际派发给 TJS 的鼠标事件在这里（主线程）发出
+    flushStickCursorInput();
+    // 帧耗时剖析：分开统计"逻辑/合成"(Run) 与"呈现"(RenderOnce+光标)，
+    // 用来判断快进卡顿到底在 CPU 合成还是在呈现。每 60 帧输出一行 [LOOP]。
+    static uint64_t profRunTicks = 0, profRenderTicks = 0;
+    static uint64_t profRunMax = 0, profRenderMax = 0;
+    static int profFrames = 0;
+    const uint64_t profT0 = SDL_GetPerformanceCounter();
 #endif
     if (!::Application->Run())
         return SDL_APP_SUCCESS;
+#ifdef _KRKRSDL3_SWITCH
+    const uint64_t profT1 = SDL_GetPerformanceCounter();
+    // 独立呈现线程已启动：本函数只推进逻辑，呈现与光标交给该线程，
+    // 逻辑帧长不再被 vkWaitForFences / vkAcquireNextImageKHR 的 vsync 等待拉长。
+    if (g_presentThreadStarted)
+    {
+        const uint64_t logicTicks = profT1 - profT0;
+        profRunTicks += logicTicks;
+        if (logicTicks > profRunMax)
+            profRunMax = logicTicks;
+        // 呈现移到独立线程后，主循环失去了原本由 present vsync 提供的限速：
+        // 空闲帧会以万次/秒空转，既烧 CPU 又和呈现线程抢核心（实测 13k 帧/秒）。
+        // 逻辑本身不需要超过 ~1kHz，这里补回节流。
+        if (logicTicks * 1000ull < (uint64_t)SDL_GetPerformanceFrequency())
+            SDL_Delay(1);
+        if (++profFrames >= 600)
+        {
+            const double f = 1000.0 / (double)SDL_GetPerformanceFrequency();
+            SDL_Log("[LOOP] logic avg=%.1fms(max %.1f) over %d frames  present=dedicated-thread",
+                    (double)profRunTicks / 600.0 * f, (double)profRunMax * f, profFrames);
+            profRunTicks = profRunMax = 0;
+            profFrames = 0;
+        }
+        if (krkrsdl3::TVPAutoTestActive())
+        {
+            krkrsdl3::TVPAutoTestNoteFrame();
+            const tjs_uint64 budget = krkrsdl3::TVPAutoTestFrameBudget();
+            if (budget && krkrsdl3::TVPAutoTestFrameCount() >= budget)
+                return SDL_APP_SUCCESS;
+        }
+        return SDL_APP_CONTINUE;
+    }
+#endif
     // 写入缓冲区
     int RW = 1280, RH = 720;
-    SDL_GetWindowSize(tvp_window, &RW, &RH);
+    TVPShimWindowSize(&RW, &RH);
     // 合成器完成渲染（清屏/绘制/呈现全部由当前渲染后端负责）
     krkrsdl3::TVPRenderOnce(RW, RH);
 #ifdef _KRKRSDL3_SWITCH
     updateStickCursor(SDL_GetTicks());
+    {
+        const uint64_t profT2 = SDL_GetPerformanceCounter();
+        const uint64_t runTicks = profT1 - profT0;
+        const uint64_t renderTicks = profT2 - profT1;
+        profRunTicks += runTicks;
+        profRenderTicks += renderTicks;
+        if (runTicks > profRunMax)
+            profRunMax = runTicks;
+        if (renderTicks > profRenderMax)
+            profRenderMax = renderTicks;
+        if (++profFrames >= 60)
+        {
+            const double f = 1000.0 / (double)SDL_GetPerformanceFrequency();
+            SDL_Log("[LOOP] avg: run=%.1fms(max %.1f)  render=%.1fms(max %.1f)",
+                    (double)profRunTicks / 60.0 * f, (double)profRunMax * f,
+                    (double)profRenderTicks / 60.0 * f, (double)profRenderMax * f);
+            profRunTicks = profRenderTicks = profRunMax = profRenderMax = 0;
+            profFrames = 0;
+        }
+    }
 #endif
     // 自动测试分支
     if (krkrsdl3::TVPAutoTestActive())
@@ -1299,6 +1888,8 @@ SDL_AppResult SDL_Fail()
 void SDL_AppQuit(void* appstate, SDL_AppResult result)
 {
 #ifdef _KRKRSDL3_SWITCH
+    // 必须先停呈现线程：它每 60Hz 调 TVPRenderOnce，后端随后就要销毁
+    StopPresentThread();
 #endif
     // -dump=PATH：退出前把最后一帧落盘
     const char* dumpPath = krkrsdl3::TVPAutoTestDumpPath();
@@ -1322,7 +1913,7 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         tvp_renderer = NULL;
     }
     SDL_DestroyWindow(tvp_window);
-#ifdef _KRKRSDL3_USE_VULKAN
+#if defined(_KRKRSDL3_USE_VULKAN) && !defined(_KRKRSDL3_SWITCH)
     if (TVPSettings.renderer == "vulkan")
         SDL_Vulkan_UnloadLibrary();
 #endif
@@ -1341,6 +1932,8 @@ void TVPSetWindowTitle(const char* title)
 
 std::string TVPGetWindowTitle()
 {
+    if (!tvp_window)
+        return std::string();
     return SDL_GetWindowTitle(tvp_window);
 }
 
@@ -1351,12 +1944,12 @@ void TVPSetWindowFullscreen(bool isFullscreen)
 
 void TVPGetWindowSize(int* w, int* h)
 {
-    SDL_GetWindowSize(tvp_window, w, h);
+    TVPShimWindowSize(w, h);
 }
 
 void TVPGetWindowSizeInPixels(int* w, int* h)
 {
-    SDL_GetWindowSizeInPixels(tvp_window, w, h);
+    TVPShimWindowSizeInPixels(w, h);
 }
 
 void TVPSetWindowSize(int w, int h)
@@ -1612,8 +2205,6 @@ void TVPRenderPresentBackend()
     SDL_RenderPresent(tvp_renderer);
 }
 
-bool g_showFpsOverlay = true;
-
 namespace {
 Uint64 g_fpsLastTickMs = 0;
 int g_fpsFrameCount = 0;
@@ -1621,6 +2212,10 @@ int g_currentFpsTenths = 0;
 
 inline void drawFpsRect(int x, int y, int w, int h, int winH, float r, float g, float b, float a) {
     if (w <= 0 || h <= 0) return;
+    if (TVPUseBackendOverlay()) {
+        krkrsdl3::TVPGetRenderBackend()->OverlayRect((float)x, (float)y, (float)w, (float)h, r, g, b, a);
+        return;
+    }
     int glY = winH - (y + h);
     glScissor(x, glY, w, h);
     glClearColor(r, g, b, a);
@@ -1658,9 +2253,10 @@ inline void updateAndRenderFpsOverlay() {
     }
 
     if (!g_showFpsOverlay) return;
-    if (!tvp_window) return;
+    // Vulkan 路径没有 SDL 窗口，但有后端覆盖层可画
+    if (!tvp_window && !TVPUseBackendOverlay()) return;
     int winW = 1280, winH = 720;
-    SDL_GetWindowSize(tvp_window, &winW, &winH);
+    TVPShimWindowSize(&winW, &winH);
     if (winW <= 0 || winH <= 0) return;
 
     int digits[4];
@@ -1683,13 +2279,18 @@ inline void updateAndRenderFpsOverlay() {
     const int padX = 16, padY = 16, digitW = 14, digitH = 24, thick = 3, gap = 6, dotW = 4, bgPad = 6;
     int totalW = count * digitW + (count - 1) * gap + dotW + gap;
 
-    GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    // GL 路径需要暂存/恢复 scissor + clearColor 状态；Vulkan 走后端矩形，
+    // 不碰 GL 状态机（也没有 GL 上下文）。
+    const bool backendOverlay = TVPUseBackendOverlay();
+    GLboolean scissorWasEnabled = false;
     GLint prevScissor[4] = {0, 0, winW, winH};
     GLfloat prevClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
-    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
-
-    glEnable(GL_SCISSOR_TEST);
+    if (!backendOverlay) {
+        scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
+        glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+        glEnable(GL_SCISSOR_TEST);
+    }
     drawFpsRect(padX - bgPad, padY - bgPad, totalW + bgPad * 2, digitH + bgPad * 2, winH, 0.05f, 0.05f, 0.05f, 0.85f);
 
     int curX = padX;
@@ -1702,17 +2303,24 @@ inline void updateAndRenderFpsOverlay() {
         curX += digitW + gap;
     }
 
-    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
-    glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
-    if (!scissorWasEnabled) glDisable(GL_SCISSOR_TEST);
+    if (!backendOverlay) {
+        glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+        glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
+        if (!scissorWasEnabled) glDisable(GL_SCISSOR_TEST);
+    }
 }
 } // namespace
 
-void TVPSwapBuffersBackend()
+void TVPDrawPlatformOverlay()
 {
     updateAndRenderFpsOverlay();
 #ifdef _KRKRSDL3_SWITCH
     renderStickCursor();
 #endif
+}
+
+void TVPSwapBuffersBackend()
+{
+    TVPDrawPlatformOverlay();
     SDL_GL_SwapWindow(tvp_window);
 }

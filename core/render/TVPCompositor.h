@@ -45,6 +45,25 @@ namespace krkrsdl3
 //   4. 绘制以"目标矩形像素坐标"为单位，letterbox 计算由合成器统一完成，
 //      所有后端行为一致。
 //---------------------------------------------------------------------------
+
+// 合成器全局锁。
+// 默认（单线程平台）没有任何竞争，加锁退化为两次原子操作，开销可忽略。
+// Switch + Vulkan 走"逻辑线程 + 独立呈现线程"时，两个线程会并发触碰后端
+// （Vulkan 对象与合成器贴图列表都不是线程安全的），由这把递归锁串行化：
+// 递归性保证 RenderOnce 内部再调 CreateTexture/UpdateTexture 不会自锁。
+void TVPLockCompositor();
+void TVPUnlockCompositor();
+
+class tTVPCompositorLock
+{
+public:
+    tTVPCompositorLock() { TVPLockCompositor(); }
+    ~tTVPCompositorLock() { TVPUnlockCompositor(); }
+    tTVPCompositorLock(const tTVPCompositorLock&) = delete;
+    tTVPCompositorLock& operator=(const tTVPCompositorLock&) = delete;
+};
+
+//---------------------------------------------------------------------------
 class iTVPRenderBackend
 {
 public:
@@ -66,6 +85,30 @@ public:
     virtual void DestroyWindowTexture(void* handle) = 0;
     // 以像素坐标绘制窗口贴图（位置与尺寸已由合成器计算，含 letterbox）
     virtual void DrawWindowTexture(void* handle, float posX, float posY, float width, float height) = 0;
+
+    // ---- 覆盖层（FPS 数字/虚拟光标）----
+    // 以窗口像素坐标为单位的纯色矩形，由平台层在帧末（EndFrame 内、窗口 pass
+    // 结束前）通过 TVPDrawPlatformOverlay() 调用。默认空实现——GL/软渲染后端
+    // 仍走各自的直接绘制路径（glScissor+glClear / SDL_Renderer）。
+    virtual void OverlayRect(float x, float y, float w, float h,
+                             float r, float g, float b, float a)
+    {
+        (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
+    }
+
+    // 覆盖层位图（RGBA8，自上而下，直通 alpha）：
+    //   Create 一次、每帧 Draw；句柄为后端持有的不透明指针，nullptr 表示不支持。
+    //   Draw 的 (x, y) 是位图左上角在窗口像素坐标中的位置（从屏幕顶部量）。
+    // 默认不支持（GL/软渲染后端返回 nullptr），平台层回退到自绘光标。
+    virtual void* OverlayImageCreate(const uint8_t* rgba, int w, int h)
+    {
+        (void)rgba; (void)w; (void)h;
+        return nullptr;
+    }
+    virtual void OverlayImageDraw(void* handle, float x, float y, float w, float h)
+    {
+        (void)handle; (void)x; (void)y; (void)w; (void)h;
+    }
 
     // ---- 2D 网格渲染（离屏目标 + 一般贴图 + 蒙版/混合 + DrawMesh）----
     // 渲染目标（离屏）：GL= FBO，软渲染= CPU 缓冲，Vulkan= 离屏图像

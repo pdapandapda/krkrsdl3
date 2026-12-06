@@ -10,12 +10,62 @@
 #include <cstdio>
 #include <vector>
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <SDL3/SDL_log.h>
 
 static void SDLCALL SwitchLogCallback(void* userdata, int category, SDL_LogPriority priority, const char* message)
 {
     fprintf(stderr, "[SDL:%d:%d] %s\n", category, (int)priority, message);
     fflush(stderr);
+}
+
+// 临时诊断：SDL3 的 Switch 后端探不到核数（sysctlbyname 未实现），会兜底返回 1。
+// 这里同时打印内核给出的核掩码，并实测 std::thread 是否真的跨核并行，
+// 用来确认"引擎并行分片"在本机能否拿到收益。启动时执行一次，约 100ms。
+static void SwitchBenchMultiThread()
+{
+    const int kShards = 3;
+    const int kIters = 12000000;
+    auto work = [](int iters) -> uint32_t
+    {
+        uint32_t x = 0x9e3779b9u;
+        for (int i = 0; i < iters; ++i)
+            x = x * 1664525u + 1013904223u;
+        return x;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    uint32_t acc = 0;
+    for (int i = 0; i < kShards; ++i)
+        acc += work(kIters);
+    auto t1 = std::chrono::steady_clock::now();
+
+    std::vector<uint32_t> res((size_t)kShards, 0u);
+    std::vector<std::thread> workers;
+    for (int i = 1; i < kShards; ++i)
+        workers.emplace_back(
+            [&res, &work, i]()
+            { res[(size_t)i] = work(kIters); });
+    res[0] = work(kIters);
+    for (auto& t : workers)
+        t.join();
+    for (int i = 0; i < kShards; ++i)
+        acc += res[(size_t)i];
+    auto t2 = std::chrono::steady_clock::now();
+
+    const double msSerial = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double msParallel = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+    u64 mask = 0;
+    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    int cores = 0;
+    for (u64 m = mask; m; m >>= 1)
+        cores += (int)(m & 1u);
+
+    SDL_Log("[MT] coremask=0x%llx cores=%d  serial=%.0fms  %d-way=%.0fms  speedup=%.2fx  (chk=%u)",
+            (unsigned long long)mask, cores, msSerial, kShards, msParallel,
+            msSerial / (msParallel > 0.0 ? msParallel : 1.0), acc);
 }
 
 extern "C" void userAppInit(void)
@@ -28,6 +78,8 @@ extern "C" void userAppInit(void)
     nxlinkStdio();
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+
+    SwitchBenchMultiThread();
 }
 
 extern "C" void userAppExit(void)

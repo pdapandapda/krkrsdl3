@@ -174,10 +174,20 @@ static void TVPDetectRender()
         else if (hasBackend("d3d9"))
             TVPSettings.renderer = "d3d9";
         // 通用系列
+#ifdef _KRKRSDL3_SWITCH
+        // Switch：NVK 原生 Vulkan 明显优于 EGL/GL 路径（G610 上 GL 会明显卡），
+        // 所以自动选择时优先 vulkan。从 hbmenu 直接启动（无 -render 参数）
+        // 走的就是这里，必须和 nxlink 测试时一致。
+        else if (hasBackend("vulkan"))
+            TVPSettings.renderer = "vulkan";
+        else if (hasBackend("opengl"))
+            TVPSettings.renderer = "opengl";
+#else
         else if (hasBackend("opengl"))
             TVPSettings.renderer = "opengl";
         else if (hasBackend("vulkan"))
             TVPSettings.renderer = "vulkan";
+#endif
         else
             TVPSettings.renderer = "software";
     }

@@ -12,8 +12,44 @@
 #else
 #include <SDL3/SDL_cpuinfo.h>
 #endif
+#ifdef _KRKRSDL3_SWITCH
+#include <switch.h>
+#endif
 
 #include <cstdio>
+
+//---------------------------------------------------------------------------
+#ifdef _KRKRSDL3_SWITCH
+// SDL3 的 Switch 后端没有实现 sysctlbyname("hw.ncpu")，SDL_GetNumLogicalCPUCores()
+// 探不到值时会兜底返回 1（连 SDL_GetSystemRAM() 也返回 0），于是引擎误以为
+// 只有单核。这里直接向内核要本进程允许使用的 CPU 核掩码。
+static tjs_int TVPSwitchProcessorNum()
+{
+    static tjs_int num = 0;
+    if (num <= 0)
+    {
+        u64 mask = 0;
+        if (R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        {
+            for (; mask; mask >>= 1)
+                num += (tjs_int)(mask & 1u);
+        }
+        if (num <= 0)
+            num = 1;
+    }
+    return num;
+}
+
+// 本进程可用的总内存（字节）→ MB
+static tjs_int64 TVPSwitchTotalMemoryMB()
+{
+    u64 total = 0;
+    if (R_FAILED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)))
+        return 0;
+    return (tjs_int64)(total / (1024 * 1024));
+}
+#endif
+//---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------
 void TVPAbortApplication(int code)
@@ -211,7 +247,11 @@ void TVPDetectCPU()
     if (TVPCPUName[0])
         log += TJS_N(" / ") + ttstr(TVPCPUName);
     TVPAddImportantLog(log);
-#ifdef _KRKRSDL3_OHOS
+#ifdef _KRKRSDL3_SWITCH
+    log = TJS_N("CPU cores: ") + ttstr(TVPSwitchProcessorNum());
+    TVPAddImportantLog(log);
+    log = TJS_N("CPU RAM: ") + ttstr((tjs_int64)(TVPSwitchTotalMemoryMB() / 1024)) + TJS_N("GB");
+#elif defined(_KRKRSDL3_OHOS)
     log = TJS_N("CPU cores: ") + ttstr(sysconf(_SC_NPROCESSORS_ONLN));
     TVPAddImportantLog(log);
     struct sysinfo si;
@@ -253,7 +293,9 @@ tjs_int TVPGetProcessorNum(void)
     static tjs_int processor_num = 0;
     if (!processor_num)
     {
-#ifdef _KRKRSDL3_OHOS
+#ifdef _KRKRSDL3_SWITCH
+        processor_num = TVPSwitchProcessorNum();
+#elif defined(_KRKRSDL3_OHOS)
         processor_num = (tjs_int)sysconf(_SC_NPROCESSORS_ONLN);
 #else
         processor_num = SDL_GetNumLogicalCPUCores();

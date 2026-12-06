@@ -634,6 +634,9 @@ void TVPWindow::PresentTexture(void* texture, tjs_int w, tjs_int h)
 {
     if (!texture)
         return;
+    // 本函数会替换 pSprite->texture（GPU 路径为零拷贝别名），而独立呈现线程
+    // 正在读同一个字段 → 必须与呈现串行化。
+    krkrsdl3::tTVPCompositorLock lk;
     krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
     if (!backend)
         return;

@@ -48,3 +48,6 @@ void TVPRenderClearBackend();
 void TVPRenderPresentBackend();
 // GL 呈现钩子（SDL_GL_SwapWindow / eglSwapBuffers），由 GLRenderBackend 调用
 void TVPSwapBuffersBackend();
+// 平台覆盖层（FPS 数字 / 虚拟光标）绘制。由 Vulkan 在 EndFrame 内、窗口 pass
+// 结束前调用；GL 路径在 TVPSwapBuffersBackend 内调用。各平台入口实现。
+void TVPDrawPlatformOverlay();

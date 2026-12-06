@@ -19,6 +19,8 @@
 
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_timer.h>
+#include <thread>
+#include <vector>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #include <dispatch/dispatch.h>
@@ -282,7 +284,7 @@ int TVPGetThreadNum(void)
 //---------------------------------------------------------------------------
 void TVPExecThreadTask(int numThreads, TVP_THREAD_TASK_FUNC func)
 {
-    if (numThreads == 1)
+    if (numThreads <= 1)
     {
         func(0);
         return;
@@ -295,10 +297,26 @@ void TVPExecThreadTask(int numThreads, TVP_THREAD_TASK_FUNC func)
         (size_t)numThreads, DISPATCH_APPLY_AUTO, (void*)&func,
         [](void* context, size_t i)
         { (*static_cast<const std::function<void(int)>*>(context))((int)i); });
-#else
+#elif defined(_OPENMP)
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < numThreads; ++i)
         func(i);
+#else
+    // 没有 OpenMP 运行时（Switch 构建未加 -fopenmp）时，上面的 #pragma omp
+    // 会被编译器直接忽略，多分片会退化成串行——那样即使核数探测正确也拿不到
+    // 任何并行收益。这里用 std::thread 兜底：当前线程跑 0 号分片，其余分片
+    // 交给临时线程。调用方保证各分片写入的行区间互不重叠。
+    std::vector<std::thread> workers;
+    workers.reserve((size_t)numThreads - 1);
+    for (int i = 1; i < numThreads; ++i)
+    {
+        workers.emplace_back(
+            [&func, i]()
+            { func(i); });
+    }
+    func(0);
+    for (auto& t : workers)
+        t.join();
 #endif
 }
 //---------------------------------------------------------------------------
