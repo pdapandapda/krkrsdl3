@@ -51,3 +51,12 @@ void TVPSwapBuffersBackend();
 // 平台覆盖层（FPS 数字 / 虚拟光标）绘制。由 Vulkan 在 EndFrame 内、窗口 pass
 // 结束前调用；GL 路径在 TVPSwapBuffersBackend 内调用。各平台入口实现。
 void TVPDrawPlatformOverlay();
+// GL 上下文归属。单线程平台是空实现；Switch 上逻辑线程与独立呈现线程交替
+// 使用同一个 EGL 上下文，每次进入 GL 调用前都要显式 make current（同一
+// context 同一时刻只能在一个线程 current，切过去之后另一个线程的调用就失效）。
+// 返回 false 表示当前线程拿不到上下文（呈现线程据此判定不可用并回退）。
+bool TVPEnsureGLContextCurrent();
+// 释放当前线程对 GL 上下文的占用（eglMakeCurrent(NO_CONTEXT)）。
+// EGL 规定同一 context 同一时刻只能绑定一个线程，另一个线程要接管就必须先
+// 由持有者释放。合成器每段临界区退出时调用一次，呈现线程才能拿到 context。
+void TVPReleaseGLContext();

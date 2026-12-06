@@ -74,7 +74,35 @@ public:
                   float u1,
                   float v1) override;
 
+    // 批绘制：同一 texture/混合状态下整批上传 + 单次 glDrawElements。
+    // 基类默认实现是逐 quad 转调 DrawMesh，每个 quad 都要重设一遍
+    // VBO/IBO/uniform/program —— CPU 侧 GL 调用量是 quad 数的十倍以上。
+    void DrawQuads(void* texture,
+                   const float* vertices,
+                   int quadCount,
+                   const uint16_t* indices = nullptr,
+                   int indexCount = 0) override;
+
+    // ---- 覆盖层（FPS 数字 / 虚拟光标）----
+    // 统一由后端绘制后，GL 路径的虚拟光标也能用 default.cur 位图，
+    // 而不是原来 glScissor+glClear 拼出来的十字线。
+    void OverlayRect(float x, float y, float w, float h,
+                     float r, float g, float b, float a) override;
+    void* OverlayImageCreate(const uint8_t* rgba, int w, int h) override;
+    void OverlayImageDraw(void* handle, float x, float y, float w, float h) override;
+
 private:
+    // 覆盖层：独立的 program/VAO/VBO，只画到默认 framebuffer。
+    // 不复用 mesh 管线是为了不污染 currentTarget_/enableColor_ 等成员状态
+    // （覆盖层在帧末追加，下一帧的状态由 DrawDevice 重新 SetBlend 决定，
+    // 但中间可能有别处读这些成员）。
+    bool EnsureOverlayProgram();
+    void DrawOverlayQuad(unsigned int texId, float x, float y, float w, float h,
+                         float r, float g, float b, float a);
+    unsigned int overlayProgram_ = 0, overlayVao_ = 0, overlayVbo_ = 0, overlayIbo_ = 0;
+    int locOvTexture_ = -1, locOvTint_ = -1;
+    unsigned int overlayWhiteTex_ = 0;
+
     // ---- 贴图（窗口贴图与一般贴图共用同一实现）----
     struct Texture
     {
@@ -114,6 +142,7 @@ private:
 
     unsigned int program_ = 0, vao_ = 0, vbo_ = 0, ibo_ = 0;
     size_t vboSize_ = 0, iboSize_ = 0;
+    std::vector<uint16_t> quadIdxScratch_; // DrawQuads 展开索引的复用缓冲
     int locTexture_ = -1, locMask_ = -1, locEnableMask_ = -1, locEnableColor_ = -1;
     int locOpa_ = -1, locUniformColor_ = -1, locColorModulation_ = -1, locViewportSize_ = -1;
 

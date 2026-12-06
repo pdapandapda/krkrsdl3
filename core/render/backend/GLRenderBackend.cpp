@@ -265,8 +265,43 @@ const char* kLayerFragmentShaderSrc = R"(#version 100
         )";
 #endif
 
+//---------------------------------------------------------------------------
+// 覆盖层 shader（FPS 方块 / 虚拟光标位图）
+//
+// 顶点复用 kMeshVertexShaderSrc（NDC 位置 + UV，输出 texCoord）。这里只做
+// "采样纹理 × 染色"，不碰蒙版/混合模式 —— 覆盖层永远是直通 alpha 叠加。
+//---------------------------------------------------------------------------
+#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
+const char* kOverlayFragmentShaderSrc = R"(
+            #version 330 core
+            out vec4 FragColor;
+            in vec2 texCoord;
+            uniform sampler2D texture1;
+            uniform vec4 tint;
+            void main()
+            {
+                FragColor = texture(texture1, texCoord) * tint;
+            }
+        )";
+#else
+const char* kOverlayFragmentShaderSrc = R"(#version 100
+            precision mediump float;
+            varying vec2 texCoord;
+            uniform sampler2D texture1;
+            uniform vec4 tint;
+            void main()
+            {
+                gl_FragColor = texture2D(texture1, texCoord) * tint;
+            }
+        )";
+#endif
+
 namespace
 {
+// Switch 上逻辑线程与呈现线程共用同一个 EGL 上下文：GL 调用前必须确认
+// 上下文在本线程 current（其他平台此函数为空实现，开销为零）。
+inline void ensureGLCurrent() { TVPEnsureGLContextCurrent(); }
+
 unsigned int CompileShader(unsigned int type, const char* src)
 {
     unsigned int shader = glCreateShader(type);
@@ -447,6 +482,7 @@ bool GLRenderBackend::EnsureResources()
 
 void GLRenderBackend::BeginFrame(int w, int h)
 {
+    ensureGLCurrent();
     viewportW = w;
     viewportH = h;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -463,12 +499,14 @@ void GLRenderBackend::BeginFrame(int w, int h)
 
 void GLRenderBackend::EndFrame()
 {
+    ensureGLCurrent();
     // 呈现交给平台钩子（SDL_GL_SwapWindow / eglSwapBuffers）
     TVPSwapBuffersBackend();
 }
 
 void GLRenderBackend::DrawWindowTexture(void* handle, float posX, float posY, float width, float height)
 {
+    ensureGLCurrent();
     Texture* tex = FindTexture(handle);
     if (!tex)
         return;
@@ -488,16 +526,46 @@ void GLRenderBackend::DrawWindowTexture(void* handle, float posX, float posY, fl
 //---------------------------------------------------------------------------
 void* GLRenderBackend::CreateWindowTexture(int width, int height)
 {
-    return CreateTexture(width, height);
+    ensureGLCurrent();
+    if (width <= 0 || height <= 0)
+        return nullptr;
+    // 窗口贴图单独创建：不用 mipmap。
+    // 它每帧被整幅 UpdateWindowTexture 覆盖一次，而以 1:1 / letterbox 缩放上屏，
+    // 采样永远到不了 mip 层 —— 原来的实现每帧都要 glGenerateMipmap 一次
+    // 1280x720（约 1.3MB × 若干级重采样），纯属浪费。
+    Texture* texture = new Texture();
+    texture->width = width;
+    texture->height = height;
+    glGenTextures(1, &texture->id);
+    glBindTexture(GL_TEXTURE_2D, texture->id);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    textures_.push_back(texture);
+    return texture;
 }
 
 void GLRenderBackend::UpdateWindowTexture(void* handle, const uint8_t* buff, int width, int height, int pitch)
 {
-    UpdateTexture(handle, buff, width, height, pitch);
+    ensureGLCurrent();
+    Texture* texture = FindTexture(handle);
+    if (!texture || !buff || width <= 0 || height <= 0)
+        return;
+    glBindTexture(GL_TEXTURE_2D, texture->id);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, buff);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    // 不生成 mipmap（见 CreateWindowTexture）。
+    // 一般贴图（CreateTexture/UpdateTexture）保持原行为，emote 网格缩小采样还要用。
 }
 
 void GLRenderBackend::DestroyWindowTexture(void* handle)
 {
+    ensureGLCurrent();
     DestroyTexture(handle);
 }
 
@@ -582,6 +650,7 @@ bool GLRenderBackend::EnsureLayerProgram()
 //---------------------------------------------------------------------------
 void* GLRenderBackend::CreateTarget(int width, int height)
 {
+    ensureGLCurrent();
     if (width <= 0 || height <= 0)
         return nullptr;
 
@@ -631,6 +700,7 @@ void* GLRenderBackend::CreateTarget(int width, int height)
 
 void GLRenderBackend::DestroyTarget(void* handle)
 {
+    ensureGLCurrent();
     Target* target = FindTarget(handle);
     if (!target)
         return;
@@ -666,6 +736,7 @@ void GLRenderBackend::DestroyTarget(void* handle)
 
 void GLRenderBackend::SetTarget(void* handle)
 {
+    ensureGLCurrent();
     if (!EnsureMeshProgram())
         return;
     currentTarget_ = FindTarget(handle);
@@ -691,6 +762,7 @@ void GLRenderBackend::SetTarget(void* handle)
 
 void GLRenderBackend::ClearTarget(bool clearColor)
 {
+    ensureGLCurrent();
     if (!currentTarget_)
         return;
     glBindFramebuffer(GL_FRAMEBUFFER, currentTarget_->fbo);
@@ -702,6 +774,7 @@ void GLRenderBackend::ClearTarget(bool clearColor)
 
 uint8_t* GLRenderBackend::LockTarget(void* handle, int& pitch)
 {
+    ensureGLCurrent();
     Target* target = FindTarget(handle);
     if (!target)
         return nullptr;
@@ -716,11 +789,13 @@ uint8_t* GLRenderBackend::LockTarget(void* handle, int& pitch)
 
 void GLRenderBackend::UnlockTarget(void* handle)
 {
+    ensureGLCurrent();
     (void)handle;
 }
 
 uint8_t* GLRenderBackend::LockTexture(void* handle, int& pitch)
 {
+    ensureGLCurrent();
     // 离屏目标的颜色贴图（DrawDevice 合成结果）：直接复用目标回读
     for (Target* target : targets_)
     {
@@ -766,6 +841,7 @@ void GLRenderBackend::UpdateTargetTexture(void* handle,
                                           int height,
                                           int pitch)
 {
+    ensureGLCurrent();
     Target* target = FindTarget(handle);
     if (!target || !pixels)
         return;
@@ -782,6 +858,7 @@ void GLRenderBackend::UpdateTargetTexture(void* handle,
 //---------------------------------------------------------------------------
 void* GLRenderBackend::CreateTexture(int width, int height)
 {
+    ensureGLCurrent();
     if (width <= 0 || height <= 0)
         return nullptr;
     Texture* texture = new Texture();
@@ -800,6 +877,7 @@ void* GLRenderBackend::CreateTexture(int width, int height)
 
 void GLRenderBackend::UpdateTexture(void* handle, const uint8_t* pixels, int width, int height, int pitch)
 {
+    ensureGLCurrent();
     Texture* texture = FindTexture(handle);
     if (!texture || !pixels)
         return;
@@ -815,6 +893,7 @@ void GLRenderBackend::UpdateTexture(void* handle, const uint8_t* pixels, int wid
 void GLRenderBackend::UploadTextureRect(void* handle, int x, int y, int width, int height,
                                         const uint8_t* pixels, int pitch)
 {
+    ensureGLCurrent();
     // 子矩形上传：GL 原生 glTexSubImage2D 带偏移，无需单独暂存。
     // 默认路径（x=y=0 且整幅）与 UpdateTexture 完全一致。
     Texture* texture = FindTexture(handle);
@@ -831,6 +910,7 @@ void GLRenderBackend::UploadTextureRect(void* handle, int x, int y, int width, i
 
 void GLRenderBackend::DestroyTexture(void* handle)
 {
+    ensureGLCurrent();
     Texture* texture = FindTexture(handle);
     if (!texture)
         return;
@@ -910,6 +990,7 @@ void GLRenderBackend::DrawMesh(const float* vertices,
                                float opacity,
                                const float* colorModulation)
 {
+    ensureGLCurrent();
     if (skipDraw_ || !currentTarget_ || !vertices || !indices || vertexCount <= 0 || indexCount <= 0)
         return;
     Texture* texture = FindTexture(handle);
@@ -975,6 +1056,121 @@ void GLRenderBackend::DrawMesh(const float* vertices,
         glUniform1i(locMask_, 1);
     }
     glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_SHORT, 0);
+}
+
+//---------------------------------------------------------------------------
+// 批绘制：整批一次上传 + 一次 draw
+//
+// 基类默认实现是逐 quad 转调 DrawMesh，于是每个 quad 都要重来一遍：
+//   glBindBuffer×2 → glBufferSubData×2 → 10 个 glUniform → glDrawElements
+// 1000 个 quad 就是 1000 套。这里把整批当成一个 mesh：
+//   1) 状态（program / 纹理 / 蒙版 / 混合参数）每批只绑一次
+//   2) 顶点整段一次上传（批次从偏移 0 开始，不累积，索引无需 baseVertex ——
+//      GLES 也没有 glDrawElementsBaseVertex）
+//   3) 索引补上 4*q 顶点基址后展开，按 16000 quad 分块（uint16 上限 65535 顶点）
+//   4) 每块一次 glDrawElements
+//---------------------------------------------------------------------------
+void GLRenderBackend::DrawQuads(void* textureHandle, const float* vertices, int quadCount,
+                                const uint16_t* indices, int indexCount)
+{
+    ensureGLCurrent();
+    if (skipDraw_ || !currentTarget_ || !vertices || quadCount <= 0)
+        return;
+    Texture* texture = FindTexture(textureHandle);
+    if (!texture || !EnsureMeshProgram())
+        return;
+
+    // opacity / 染色属于"当前混合状态"（批接口不带这两个参数），
+    // 与基类默认实现取同一来源，行为一致。
+    const float opacity = GetBlendOpacity();
+    const float* modulation = GetBlendModulation();
+
+    if (vbo_ == 0)
+        glGenBuffers(1, &vbo_);
+    if (ibo_ == 0)
+        glGenBuffers(1, &ibo_);
+
+    glBindVertexArray(vao_);
+    glUseProgram(program_);
+    glUniform1f(locOpa_, opacity);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture->id);
+    glUniform1i(locTexture_, 0);
+    const bool useMask = (maskTarget_ != nullptr);
+    glUniform1i(locEnableMask_, useMask ? GL_TRUE : GL_FALSE);
+    glUniform1i(locEnableColor_, enableColor_ ? GL_TRUE : GL_FALSE);
+    glUniform4f(locUniformColor_, uniformColor_[0], uniformColor_[1], uniformColor_[2],
+                uniformColor_[3]);
+    glUniform4f(locColorModulation_, modulation[0], modulation[1], modulation[2], modulation[3]);
+    glUniform2f(locViewportSize_, (float)currentTarget_->width, (float)currentTarget_->height);
+    if (useMask)
+    {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, maskTarget_->colorTex);
+        glUniform1i(locMask_, 1);
+        glActiveTexture(GL_TEXTURE0);
+    }
+
+    const uint16_t defaultIdx[6] = {0, 1, 2, 2, 3, 0};
+    const uint16_t* srcIdx = (indices && indexCount >= quadCount * 6) ? indices : defaultIdx;
+
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    // 属性指针每次批绑定一次即可（VAO 已恢复为 vao_，不会污染别的 VAO）
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    constexpr int kQuadsPerChunk = 16000; // 64000 顶点，留出 uint16 余量
+    for (int start = 0; start < quadCount; start += kQuadsPerChunk)
+    {
+        const int n = std::min(kQuadsPerChunk, quadCount - start);
+        const float* srcV = vertices + (size_t)start * 16;
+        const size_t vertexBytes = (size_t)n * 4 * sizeof(float);
+        const size_t indexBytes = (size_t)n * 6 * sizeof(uint16_t);
+
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        if (vertexBytes > vboSize_)
+        {
+            glBufferData(GL_ARRAY_BUFFER, vertexBytes, srcV, GL_DYNAMIC_DRAW);
+            vboSize_ = vertexBytes;
+        }
+        else
+        {
+            glBufferSubData(GL_ARRAY_BUFFER, 0, vertexBytes, srcV);
+        }
+
+        // 索引展开：dst[q*6+k] = srcIdx[k] + 4*q
+        quadIdxScratch_.resize((size_t)n * 6);
+        uint16_t* dst = quadIdxScratch_.data();
+        const uint16_t b0 = srcIdx[0], b1 = srcIdx[1], b2 = srcIdx[2];
+        const uint16_t b3 = srcIdx[3], b4 = srcIdx[4], b5 = srcIdx[5];
+        for (int q = 0; q < n; ++q)
+        {
+            const uint16_t base = (uint16_t)(q * 4);
+            uint16_t* d = dst + (size_t)q * 6;
+            d[0] = (uint16_t)(b0 + base);
+            d[1] = (uint16_t)(b1 + base);
+            d[2] = (uint16_t)(b2 + base);
+            d[3] = (uint16_t)(b3 + base);
+            d[4] = (uint16_t)(b4 + base);
+            d[5] = (uint16_t)(b5 + base);
+        }
+
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+        if (indexBytes > iboSize_)
+        {
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexBytes, dst, GL_STREAM_DRAW);
+            iboSize_ = indexBytes;
+        }
+        else
+        {
+            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, indexBytes, dst);
+        }
+
+        glDrawElements(GL_TRIANGLES, (GLsizei)(n * 6), GL_UNSIGNED_SHORT, 0);
+    }
 }
 
 //---------------------------------------------------------------------------
@@ -1060,6 +1256,7 @@ void GLRenderBackend::DrawRect(void* handle,
                                float u1,
                                float v1)
 {
+    ensureGLCurrent();
     if (!currentTarget_ || !handle)
         return;
     Texture* texture = FindTexture(handle);
@@ -1125,6 +1322,158 @@ void GLRenderBackend::DrawRect(void* handle,
     glBindTexture(GL_TEXTURE_2D, texture->id);
     glUniform1i(locLayerTexture_, 0);
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+}
+
+//---------------------------------------------------------------------------
+// 覆盖层（FPS 方块 / 虚拟光标位图）
+//
+// 独立于 mesh 管线：自己一套 program/VAO/VBO，只画到默认 framebuffer。
+// 这样既不污染 currentTarget_/enableColor_ 等成员状态，也不依赖帧内
+// 最后一次 SetTarget 绑定的是哪个 FBO —— 原来 glScissor+glClear 直接作用
+// 在"当前绑定的 FBO"上，若合成结束时没解绑 layer target，FPS/光标会被
+// 画到离屏目标里而不上屏。
+//---------------------------------------------------------------------------
+bool GLRenderBackend::EnsureOverlayProgram()
+{
+    ensureGLCurrent();
+    if (overlayProgram_ != 0 && glIsProgram(overlayProgram_) == GL_TRUE)
+        return true;
+
+    unsigned int vs = CompileShader(GL_VERTEX_SHADER, kMeshVertexShaderSrc);
+    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, kOverlayFragmentShaderSrc);
+    unsigned int prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    int success = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &success);
+    if (!success)
+    {
+        char log[512];
+        glGetProgramInfoLog(prog, 512, nullptr, log);
+        TVPConsoleLog("GLRenderBackend overlay program link error: %s", log);
+    }
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!success)
+        return false;
+
+    locOvTexture_ = glGetUniformLocation(prog, "texture1");
+    locOvTint_ = glGetUniformLocation(prog, "tint");
+
+    glGenVertexArrays(1, &overlayVao_);
+    glGenBuffers(1, &overlayVbo_);
+    glGenBuffers(1, &overlayIbo_);
+
+    glBindVertexArray(overlayVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, overlayVbo_);
+    glBufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    const uint16_t idx[6] = {0, 1, 2, 2, 3, 0};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, overlayIbo_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+    glBindVertexArray(0);
+
+    // 1x1 白纹理：纯色矩形靠 tint 着色，省一套管线
+    const uint8_t white[4] = {255, 255, 255, 255};
+    glGenTextures(1, &overlayWhiteTex_);
+    glBindTexture(GL_TEXTURE_2D, overlayWhiteTex_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    overlayProgram_ = prog;
+    return true;
+}
+
+void GLRenderBackend::DrawOverlayQuad(unsigned int texId, float x, float y, float w, float h,
+                                      float r, float g, float b, float a)
+{
+    ensureGLCurrent();
+    if (texId == 0 || w <= 0.5f || h <= 0.5f || !EnsureOverlayProgram())
+        return;
+
+    const int vw = viewportW > 0 ? viewportW : 1280;
+    const int vh = viewportH > 0 ? viewportH : 720;
+
+    // 窗口像素坐标（y 从屏幕顶部量）→ NDC。
+    // UV：位图第 0 行是图像顶部，GL 纹理 v=0 对应该行，所以顶部顶点用 v=0。
+    const float l = x / (float)vw * 2.0f - 1.0f;
+    const float rr = (x + w) / (float)vw * 2.0f - 1.0f;
+    const float t = 1.0f - y / (float)vh * 2.0f;
+    const float bb = 1.0f - (y + h) / (float)vh * 2.0f;
+    const float v[16] = {
+        l,  t,  0.0f, 0.0f,
+        rr, t,  1.0f, 0.0f,
+        rr, bb, 1.0f, 1.0f,
+        l,  bb, 0.0f, 1.0f,
+    };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, vw, vh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    glUseProgram(overlayProgram_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texId);
+    glUniform1i(locOvTexture_, 0);
+    glUniform4f(locOvTint_, r, g, b, a);
+
+    glBindVertexArray(overlayVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, overlayVbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(v), v);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+}
+
+void GLRenderBackend::OverlayRect(float x, float y, float w, float h,
+                                  float r, float g, float b, float a)
+{
+    if (!EnsureOverlayProgram())
+        return;
+    DrawOverlayQuad(overlayWhiteTex_, x, y, w, h, r, g, b, a);
+}
+
+void* GLRenderBackend::OverlayImageCreate(const uint8_t* rgba, int w, int h)
+{
+    ensureGLCurrent();
+    if (!rgba || w <= 0 || h <= 0)
+        return nullptr;
+    Texture* texture = new Texture();
+    texture->width = w;
+    texture->height = h;
+    glGenTextures(1, &texture->id);
+    glBindTexture(GL_TEXTURE_2D, texture->id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // 光标按 1:1 画，不要 mipmap（GL_LINEAR_MIPMAP_LINEAR 在 1:1 下也会发糊）
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    textures_.push_back(texture);
+    return texture;
+}
+
+void GLRenderBackend::OverlayImageDraw(void* handle, float x, float y, float w, float h)
+{
+    Texture* texture = FindTexture(handle);
+    if (!texture)
+        return;
+    DrawOverlayQuad(texture->id, x, y, w, h, 1.0f, 1.0f, 1.0f, 1.0f);
 }
 
 // 兼容保留：历史接口（当前无外部调用者），供扩展检查使用

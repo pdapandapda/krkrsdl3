@@ -105,11 +105,17 @@ static void TVPShimWindowSizeInPixels(int* w, int* h)
 
 // 覆盖层（FPS 数字 / 虚拟光标）是否改由渲染后端绘制。
 // Vulkan 路径没有 GL 上下文也没有 SDL 窗口，GL 的 glScissor+glClear 与
-// SDL_Renderer 都不可用，改为后端 OverlayRect（窗口像素坐标纯色矩形）。
+// SDL_Renderer 都不可用；opengl 路径虽然能直接调 GL，但 glScissor 作用的
+// 是"当前绑定的 FBO"，合成结束时若还停在 layer target 上就会画到离屏缓冲里。
+// 两个 GPU 后端都改走后端覆盖层（opengl 见 GLRenderBackend::Overlay*），
+// 坐标语义统一、光标也能用同一份 default.cur 位图。
 static bool TVPUseBackendOverlay()
 {
     krkrsdl3::iTVPRenderBackend* be = krkrsdl3::TVPGetRenderBackend();
-    return be != nullptr && std::string(be->GetName()) == "vulkan";
+    if (be == nullptr)
+        return false;
+    const std::string name = be->GetName();
+    return name == "vulkan" || name == "opengl";
 }
 
 // 按后端名创建窗口（尺寸来自 TVPSettings，-window=WxH 可配置）
@@ -496,9 +502,22 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 
 #ifdef _KRKRSDL3_SWITCH
     // Vulkan 已就绪：启动独立呈现线程（~60Hz），让逻辑帧长不再决定光标/呈现节奏。
+    //
+    // opengl 不做独立呈现线程 —— 试过，结论是这条路在 Switch 的 SDL3/EGL 上不可行：
+    //   1. 跨线程 make current 本身可以做到（启动时让出 + 每段临界区退出释放，
+    //      已经不再报 EGL_BAD_ACCESS）；
+    //   2. 但同一个 EGL context + 同一个 window surface 在两个线程间来回迁移后，
+    //      Mesa 的 swapchain 状态会失效：呈现线程能画出 overlay（FPS/光标），
+    //      主线程上传的窗口贴图却上不了屏，表现就是"先出现 FPS 和光标，然后黑屏"。
+    // 要绕过就得给呈现线程另建一个共享 context（share group）并自己操作原生 EGL，
+    // 收益（加载时光标不冻）远小于风险，因此 opengl 保持单线程呈现：
+    // 覆盖层（default.cur 光标 / FPS）仍走后端绘制，只是节奏跟随逻辑帧。
     // 自动测试需要确定性帧，保持单线程呈现。
     if (TVPSettings.renderer == "vulkan" && !krkrsdl3::TVPAutoTestActive())
+    {
         StartPresentThread();
+        SDL_Log("[PRESENT] renderer=%s uses dedicated present thread", TVPSettings.renderer.c_str());
+    }
 #endif
 
     SDL_Log("[DEBUG] Init video/renderer done, starting Application...");
@@ -997,7 +1016,10 @@ constexpr float STICK_MAX_STEP = 0.015f;
 
 
 
-bool g_stickCursorVisible = false;
+// 光标可见性：呈现线程写、主线程（手柄按键处理）读，必须是原子量。
+// 用普通 bool 时 ARM 上弱内存序 + 循环内缓存，主线程可能一直读到 false，
+// 于是"光标明明在屏幕上，按 A 却没发任何鼠标事件"——看起来就是点击被吞了。
+std::atomic<bool> g_stickCursorVisible{false};
 // 触摸之后光标要"重新解锁"才会出现：手指接管时把光标藏掉，之后只有一次
 // 明确的大幅推杆（>50%）才把它放回来。否则拇指搭在摇杆上产生的十几%
 // 漂移会把光标反复顶出来，看起来就是"触摸了光标还在"。
@@ -1014,8 +1036,9 @@ Sint16 g_lastRawRX = 0;
 Sint16 g_lastRawRY = 0;
 Uint64 g_lastStickTickMs = 0;
 Uint64 g_lastScrollTickMs = 0;
-bool g_stickLeftDown = false;
-bool g_stickRightDown = false;
+// 虚拟左右键是否按下：主线程（手柄事件）写，呈现线程读（按住期间冻结光标）。
+std::atomic<bool> g_stickLeftDown{false};
+std::atomic<bool> g_stickRightDown{false};
 bool g_stickCtrlDown = false;
 
 // ---- 呈现线程 / 光标输入跨线程交接 ----
@@ -1027,6 +1050,10 @@ bool g_stickCtrlDown = false;
 std::thread g_presentThread;
 std::atomic<bool> g_presentThreadRun{false};
 bool g_presentThreadStarted = false;
+// 呈现线程是否拿到了可用的 GL 上下文。opengl 路径下它要在自己的线程里
+// make current；若 SDL/EGL 不支持跨线程绑定，这里会变成 false，
+// 主线程随即停掉呈现线程、退回单线程渲染（避免"循环在跑但画面全黑"）。
+std::atomic<bool> g_presentThreadHealthy{true};
 
 std::atomic<bool> g_stickMousePending{false};
 std::atomic<float> g_stickMouseX{0.5f};
@@ -1155,7 +1182,16 @@ inline void updateStickCursor(Uint64 nowMs) {
     // 满偏会一步走 0.027（1280 宽下 35px），肉眼看就是"窜一下"。
     if (dt > 0.033f) dt = 0.033f;
 
-    if (g_stickCursorVisible && (g_leftStickX != 0.0f || g_leftStickY != 0.0f)) {
+    // 按住虚拟左/右键期间冻结光标位移。
+    // 拇指从摇杆挪到 A 键的几十毫秒里，摇杆回中过程会产生一串过渡读数，
+    // 光标继续往外走 —— 结果 down 和 up 落在不同位置，KAG 的 onClick（用 up
+    // 坐标判定）就打不到按钮上，观感就是"点了没反应/点击被吞"。
+    // 冻结只影响位移，采样照旧，松手后不会跳变。
+    const bool frozen = g_stickLeftDown.load(std::memory_order_relaxed) ||
+                        g_stickRightDown.load(std::memory_order_relaxed);
+
+    if (!frozen && g_stickCursorVisible &&
+        (g_leftStickX != 0.0f || g_leftStickY != 0.0f)) {
         float stepX = g_leftStickX * STICK_CURSOR_SPEED * dt;
         float stepY = g_leftStickY * STICK_CURSOR_SPEED * dt;
         float stepMag = sqrtf(stepX * stepX + stepY * stepY);
@@ -1202,6 +1238,12 @@ inline void updateStickCursor(Uint64 nowMs) {
             g_stickScrollPending.store(dy, std::memory_order_relaxed);
         g_lastScrollTickMs = nowMs;
     }
+
+    // 无条件刷新原子坐标：pending 只决定"要不要派发 motion"，坐标本身每帧都要
+    // 更新。否则主线程在"光标停下之后再按 A"时，读到的是上一次移动时的位置
+    // （光标在屏幕上已经走远了，点击却落在旧点）。
+    g_stickMouseX.store(g_stickCursorX, std::memory_order_relaxed);
+    g_stickMouseY.store(g_stickCursorY, std::memory_order_relaxed);
 }
 
 // 由主线程在每帧调用：把呈现线程攒下的光标输入派发进 TJS（合并为最新一份）。
@@ -1513,25 +1555,58 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
                     krkrsdl3::KRKR_Trig_KeyUp(SDL_SCANCODE_LCTRL);
                 }
             }
-            if (g_stickCursorVisible) {
+            // 触摸之后光标是藏着的；此时按 A/B 应当视为"切回手柄/光标操作"：
+            // 直接把光标放出来，并让这一次按下就生效。
+            // 否则第一次按 A 永远被下面那道 if 拦掉（日志 skipped (cursor hidden)），
+            // 用户手感就是"要点两次才有一次响应"。
+            if (down && (btn == SDL_GAMEPAD_BUTTON_EAST || btn == SDL_GAMEPAD_BUTTON_SOUTH) &&
+                !g_stickCursorVisible.load(std::memory_order_relaxed))
+            {
+                g_stickCursorArmed.store(true, std::memory_order_relaxed);
+                g_stickCursorVisible.store(true, std::memory_order_relaxed);
+            }
+
+            if (g_stickCursorVisible)
+            {
+                // 点击位置取呈现线程发布的原子坐标（每帧无条件更新），
+                // 不直接读正被改写的 g_stickCursorX/Y。
+                const float cx = g_stickMouseX.load(std::memory_order_relaxed);
+                const float cy = g_stickMouseY.load(std::memory_order_relaxed);
+
+                // 无条件把当前位置补发一次 motion —— 这是"必须点两次才生效"的根因。
+                //
+                // KAG 的 onClick / 命中测试用的是"上一次 onMouseMove 记下的位置"。
+                // 没有独立呈现线程时，updateStickCursor 在主线程每帧跑、每帧都发
+                // motion；有了呈现线程后 motion 走 pending 合并，光标一停下就不再发，
+                // 而 onMouseMove 是 DISCARDABLE + IMMEDIATE，遇到 evDisabled 会被
+                // TVPPostEvent 直接丢弃 —— 光标的最后一次移动可能根本没送到脚本层。
+                // 于是第一次点击的命中测试用的是旧位置（打空），
+                // 而点击本身又更新了记录位置，所以第二次才成功。
+                sendMouseMotion(cx, cy);
+                g_stickMousePending.store(false, std::memory_order_relaxed);
+
                 Uint32 evType = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
                 if (btn == SDL_GAMEPAD_BUTTON_EAST) {
                     if (down && !g_stickLeftDown) {
                         g_stickLeftDown = true;
-                        sendMouseEvent(SDL_BUTTON_LEFT, evType, g_stickCursorX, g_stickCursorY, true);
+                        sendMouseEvent(SDL_BUTTON_LEFT, evType, cx, cy, true);
                     } else if (!down && g_stickLeftDown) {
                         g_stickLeftDown = false;
-                        sendMouseEvent(SDL_BUTTON_LEFT, evType, g_stickCursorX, g_stickCursorY, true);
+                        sendMouseEvent(SDL_BUTTON_LEFT, evType, cx, cy, true);
                     }
                 } else if (btn == SDL_GAMEPAD_BUTTON_SOUTH) {
                     if (down && !g_stickRightDown) {
                         g_stickRightDown = true;
-                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, g_stickCursorX, g_stickCursorY, true);
+                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, cx, cy, true);
                     } else if (!down && g_stickRightDown) {
                         g_stickRightDown = false;
-                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, g_stickCursorX, g_stickCursorY, true);
+                        sendMouseEvent(SDL_BUTTON_RIGHT, evType, cx, cy, true);
                     }
                 }
+            }
+            else if (btn == SDL_GAMEPAD_BUTTON_EAST || btn == SDL_GAMEPAD_BUTTON_SOUTH)
+            {
+                // 光标隐藏时按 A/B 不发鼠标事件（触摸接管）
             }
             break;
         }
@@ -1738,6 +1813,17 @@ static void OnSwitchNativeTouch(uint64_t id, float x, float y, int type)
 // 线程状态变量定义在上方的匿名 namespace 里。
 static void PresentThreadMain()
 {
+    // opengl 路径：本线程必须先拿到 GL 上下文。拿不到就直接退出并置不可用，
+    // 主线程下一帧会停掉呈现线程、退回单线程渲染。
+    if (krkrsdl3::TVPGetRenderBackend() &&
+        std::string(krkrsdl3::TVPGetRenderBackend()->GetName()) == "opengl" &&
+        !TVPEnsureGLContextCurrent())
+    {
+        SDL_Log("[PRESENT] GL context unavailable on present thread, falling back");
+        g_presentThreadHealthy.store(false, std::memory_order_relaxed);
+        return;
+    }
+
     uint64_t nextTick = SDL_GetTicks();
     uint64_t accMs = 0, maxMs = 0;
     int frames = 0;
@@ -1773,6 +1859,9 @@ static void PresentThreadMain()
         else
             SDL_Delay((Uint32)(nextTick - now));
     }
+
+    // 退出前让出手里的 GL 上下文，主线程才能立刻接管（见 StopPresentThread）
+    TVPReleaseGLContext();
 }
 
 static void StartPresentThread()
@@ -1780,6 +1869,10 @@ static void StartPresentThread()
     if (g_presentThreadStarted)
         return;
     g_presentThreadStarted = true;
+    // 关键的交接顺序：先把主线程手里的 GL 上下文放掉，呈现线程才能
+    // eglMakeCurrent 成功。EGL 规定同一 context 同一时刻只能绑一个线程，
+    // 之前就是因为这里没释放，呈现线程拿到的是 EGL_BAD_ACCESS。
+    TVPReleaseGLContext();
     g_presentThreadRun.store(true, std::memory_order_relaxed);
     g_presentThread = std::thread(PresentThreadMain);
     SDL_Log("[PRESENT] dedicated present thread started (~60Hz)");
@@ -1810,6 +1903,13 @@ SDL_AppResult SDL_AppIterate(void* appstate)
     // 采样停摆导致光标按旧值继续滑行。
     // 呈现线程只更新光标坐标，实际派发给 TJS 的鼠标事件在这里（主线程）发出
     flushStickCursorInput();
+    // 呈现线程拿不到 GL 上下文时会自己退出：这里把它收回来，恢复主线程渲染，
+    // 否则 g_presentThreadStarted 仍为 true，主线程会一直跳过 TVPRenderOnce。
+    if (g_presentThreadStarted && !g_presentThreadHealthy.load(std::memory_order_relaxed))
+    {
+        StopPresentThread();
+        SDL_Log("[PRESENT] back to main-thread rendering");
+    }
     // 帧耗时剖析：分开统计"逻辑/合成"(Run) 与"呈现"(RenderOnce+光标)，
     // 用来判断快进卡顿到底在 CPU 合成还是在呈现。每 60 帧输出一行 [LOOP]。
     static uint64_t profRunTicks = 0, profRenderTicks = 0;
@@ -2335,4 +2435,47 @@ void TVPSwapBuffersBackend()
 {
     TVPDrawPlatformOverlay();
     SDL_GL_SwapWindow(tvp_window);
+}
+
+// GL 上下文归属。
+//
+// Switch 上逻辑线程与独立呈现线程共用同一个 EGL 上下文（EGL 规定同一时刻
+// 只能在一个线程 current）。呈现线程 make current 之后，主线程再调 GL
+// 就会打到空上下文上 —— 所以凡是进入 GL 调用（后端各入口）都先过这里切回。
+// 未启动呈现线程时它是纯 no-op（SDL_GL_GetCurrentContext 一次比较）。
+bool TVPEnsureGLContextCurrent()
+{
+#if defined(_KRKRSDL3_SWITCH)
+    if (tvp_glContext == NULL || tvp_window == NULL)
+        return false;
+    if (SDL_GL_GetCurrentContext() == tvp_glContext)
+        return true;
+    if (SDL_GL_MakeCurrent(tvp_window, tvp_glContext))
+        return true;
+    static bool sWarned = false;
+    if (!sWarned)
+    {
+        sWarned = true;
+        SDL_Log("[GL-CTX] SDL_GL_MakeCurrent failed: %s", SDL_GetError());
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
+// 释放当前线程对 GL 上下文的占用。
+// 只有存在第二个使用者（呈现线程）时才需要：单线程时让 context 常驻，
+// 省掉每帧往返的 eglMakeCurrent 开销。
+void TVPReleaseGLContext()
+{
+#if defined(_KRKRSDL3_SWITCH)
+    if (!g_presentThreadStarted)
+        return;
+    if (tvp_glContext == NULL || tvp_window == NULL)
+        return;
+    if (SDL_GL_GetCurrentContext() != tvp_glContext)
+        return;
+    SDL_GL_MakeCurrent(tvp_window, NULL);
+#endif
 }

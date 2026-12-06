@@ -1,6 +1,7 @@
 #include "tjsCommHead.h"
 #include "TVPCompositor.h"
 #include "Platform.h"
+#include "PlatformView.h" // TVPReleaseGLContext（GL 上下文跨线程交接）
 
 #include <algorithm>
 #include <vector>
@@ -26,12 +27,23 @@ static std::recursive_mutex& CompositorMutex()
     static std::recursive_mutex m;
     return m;
 }
+// 递归深度（每线程）。GL 上下文只能在最外层临界区结束时释放，
+// 嵌套的内层退出时还在同一段 GL 使用中。
+static thread_local int CompositorLockDepth = 0;
 void TVPLockCompositor()
 {
     CompositorMutex().lock();
+    ++CompositorLockDepth;
 }
 void TVPUnlockCompositor()
 {
+    // 释放必须发生在解锁之前：另一个线程拿到锁后会立刻 make current，
+    // 而 EGL 要求原持有者先解除绑定（否则 eglMakeCurrent 返回 EGL_BAD_ACCESS）。
+    if (--CompositorLockDepth <= 0)
+    {
+        CompositorLockDepth = 0;
+        TVPReleaseGLContext();
+    }
     CompositorMutex().unlock();
 }
 } // namespace krkrsdl3

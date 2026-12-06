@@ -456,3 +456,14 @@ void TVPSwapBuffersBackend()
 void TVPDrawPlatformOverlay()
 {
 }
+
+// GL 上下文切换：OHOS 单线程渲染，上下文始终在主线程 current，空实现
+bool TVPEnsureGLContextCurrent()
+{
+    return true;
+}
+
+// OHOS 没有第二个渲染线程，context 一直由主线程持有，无需释放
+void TVPReleaseGLContext()
+{
+}
