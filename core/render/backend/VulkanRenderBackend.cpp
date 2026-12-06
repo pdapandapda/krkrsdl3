@@ -11,6 +11,7 @@
 #include <mutex>
 
 #include "Platform.h"
+#include "PlatformThread.h"
 #include "PlatformView.h"
 #include "TVPDebug.h"
 #include "TVPSettings.h"
@@ -376,6 +377,8 @@ private:
     void WaitMeshIdle(); // 命令缓冲复用前确认上一次提交已完成
     bool EnsureStaging(size_t bytes);
     bool EnsureVertexBuffers(size_t vertexBytes, size_t indexBytes);
+    // 索引是 uint16：一次提交内顶点基址不能越过 65535，撞上了就先提交并重置游标
+    bool EnsureUint16Headroom(int vertexCount);
     uint8_t* LockTargetInternal(Target* target, int& pitch);
 
     // Layer 合成（惰性初始化）
@@ -3100,6 +3103,19 @@ void VulkanRenderBackend::AdvanceMeshSlot()
     meshIndexCursor_ = 0;
 }
 
+bool VulkanRenderBackend::EnsureUint16Headroom(int vertexCount)
+{
+    // 索引缓冲是 UINT16，索引值 = 顶点基址 + 本批偏移。顶点缓冲按帧复用、
+    // 游标只增不减，大帧（每帧数千个 quad）会让基址越过 65535，之后所有
+    // 索引回绕、图形直接错位。撞上限时先提交当前记录（同时把游标归零），
+    // 相当于在同一帧内另起一批。
+    const size_t need = meshVertexCursor_ / 16 + (size_t)vertexCount;
+    if (need <= 65535)
+        return true;
+    FlushMeshCommands(true);
+    return (meshVertexCursor_ / 16 + (size_t)vertexCount) <= 65535;
+}
+
 bool VulkanRenderBackend::EnsureVertexBuffers(size_t vertexBytes, size_t indexBytes)
 {
     // vertexBytes/indexBytes 是"本帧累计所需容量"（调用方传 游标+本批），不是本批大小。
@@ -3272,6 +3288,9 @@ void VulkanRenderBackend::DrawMesh(const float* vertices,
     // 必须在 BeginPass 之前：扩容会提交并结束当前 pass，之后就不能再录制了。
     if (!EnsureVertexBuffers(meshVertexCursor_ + vertexBytes, meshIndexCursor_ + indexBytes))
         return;
+    // uint16 索引基址溢出保护（大帧才会触发），必须在 BeginPass 之前
+    if (!EnsureUint16Headroom(vertexCount))
+        return;
     if (prof)
     {
         tpC = VkProf::Clock::now();
@@ -3362,15 +3381,140 @@ void VulkanRenderBackend::DrawQuads(void* handle, const float* vertices, int qua
                                     const uint16_t* indices, int indexCount)
 {
     // 批绘制：抽象层契约是"同一 texture / 当前 SetBlend 状态下一批 quad"。
-    // VK 实现逐 quad 走 DrawMesh 的成熟路径——描述符/管线/缓冲绑定与单图绘制
-    // 完全一致，避免专用批路径在复杂资源生命周期下出现命令缓冲状态失配。
-    // 批处理的核心收益在调用方：一次 SetBlend、一段连续顶点数据，CPU 缓存友好。
+    //
+    // 以前这里逐 quad 转调 DrawMesh，等于每个 quad 都要重做一遍参数校验、
+    // 重新绑管线/顶点缓冲/索引缓冲/描述符、单独一次 memcpy、单独一次
+    // vkCmdDrawIndexed —— CPU 侧的 API 调用次数是 quad 数的 8 倍以上。
+    // 现在真正合批：
+    //   1) 一次 EnsureVertexBuffers / 一次 BeginPass / 一次状态绑定
+    //   2) 顶点整段一次 memcpy；索引修正（加顶点基址）按核数分片并行填写
+    //   3) 一次 vkCmdDrawIndexed 画完整个批次
+    // 状态（透明度/染色/蒙版/混合模式）在整批内本来就一致，语义与逐 quad 等价。
+    auto _t = VkProf::Time(VkProf::Get().drawMs);
     if (skipDraw_ || !currentTarget_ || !vertices || quadCount <= 0)
         return;
+    if (!EnsureMeshResources())
+        return;
+
+    Texture* texture = FindTexture(handle);
+    Target* targetAsTexture = texture ? nullptr : FindTarget(handle);
+    if (!texture && !targetAsTexture)
+        return;
+
     const uint16_t defaultIdx[6] = {0, 1, 2, 2, 3, 0};
     const uint16_t* srcIdx = (indices && indexCount >= quadCount * 6) ? indices : defaultIdx;
-    for (int q = 0; q < quadCount; ++q)
-        DrawMesh(vertices + (size_t)q * 16, 4, srcIdx, 6, handle, blendOpacity_, blendModulation_);
+
+    // 写后读可见性：与 DrawMesh 同一策略——只有采样"本 command buffer 内刚写入
+    // 过的图像"时才需要先提交（同一提交内的 barrier 不被 RADV 保证）。
+    VkImage sampleImage = texture ? texture->image : targetAsTexture->image;
+    if (IsImageWritten(sampleImage) || (maskTarget_ && IsImageWritten(maskTarget_->image)))
+        FlushMeshCommands();
+    if (sampleImage != VK_NULL_HANDLE && !IsImageSampled(sampleImage))
+        sampledImages_.push_back(sampleImage);
+    if (maskTarget_ && !IsImageSampled(maskTarget_->image))
+        sampledImages_.push_back(maskTarget_->image);
+
+    int pipelineIndex = kPipelineNormal;
+    switch (blendMode_)
+    {
+        case 1:
+        case 4:
+            pipelineIndex = kPipelineMultiply;
+            break;
+        case 21:
+            pipelineIndex = kPipelineColor;
+            break;
+        default:
+            pipelineIndex = kPipelineNormal;
+            break;
+    }
+
+    const int shardThreads = std::max(1, TVPGetThreadNum());
+
+    // 索引是 uint16，且索引里已经预先加了本批的顶点基址：
+    // 单批顶点数必须 < 65536，按 16000 quad（64000 顶点）分块，留出余量。
+    constexpr int kQuadsPerChunk = 16000;
+    for (int start = 0; start < quadCount; start += kQuadsPerChunk)
+    {
+        const int n = std::min(kQuadsPerChunk, quadCount - start);
+        const float* srcV = vertices + (size_t)start * 16;
+        const size_t vertexBytes = (size_t)n * 4 * sizeof(float);
+        const size_t indexBytes = (size_t)n * 6 * sizeof(uint16_t);
+        // 必须在 BeginPass 之前：扩容会提交并结束当前 pass
+        if (!EnsureVertexBuffers(meshVertexCursor_ + vertexBytes, meshIndexCursor_ + indexBytes))
+            return;
+        // 同上：uint16 顶点基址溢出前先提交重置（极端大帧才会触发）
+        if (!EnsureUint16Headroom(n * 4))
+            return;
+        if (!passActive_ && !BeginPass(currentTarget_, passClear_))
+        {
+            TVPConsoleLog("VK DrawQuads: BeginPass failed");
+            return;
+        }
+        vkCmdBindPipeline(meshCommandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          meshPipelines_[pipelineIndex]);
+
+        const uint32_t vBase = (uint32_t)(meshVertexCursor_ / 16); // 每顶点 4 float = 16B
+        const uint32_t iBase = (uint32_t)(meshIndexCursor_ / sizeof(uint16_t));
+        uint8_t* vDst = meshVertexMapped_ + meshVertexCursor_;
+        uint16_t* iDst = (uint16_t*)(meshIndexMapped_ + meshIndexCursor_);
+
+        // 顶点：整段一次 memcpy（原来是每 quad 一次）
+        std::memcpy(vDst, srcV, vertexBytes);
+
+        // 索引：dst[k] = srcIdx[k] + vBase + q*4 —— 分片并行填写，各片写互不重叠区间
+        const int threads = (n >= 512) ? std::min(shardThreads, n) : 1;
+        auto fillRange = [&](int begin, int end)
+        {
+            for (int q = begin; q < end; ++q)
+            {
+                const uint16_t base = (uint16_t)(vBase + q * 4);
+                uint16_t* dst = iDst + (size_t)q * 6;
+                for (int k = 0; k < 6; ++k)
+                    dst[k] = (uint16_t)(srcIdx[k] + base);
+            }
+        };
+        if (threads <= 1)
+        {
+            fillRange(0, n);
+        }
+        else
+        {
+            TVPExecThreadTask(threads,
+                              [&](int t)
+                              {
+                                  fillRange(n * t / threads, n * (t + 1) / threads);
+                              });
+        }
+
+        VkDeviceSize bindOffset = 0;
+        vkCmdBindVertexBuffers(meshCommandBuffer_, 0, 1, &meshVertexBuffer_, &bindOffset);
+        vkCmdBindIndexBuffer(meshCommandBuffer_, meshIndexBuffer_, 0, VK_INDEX_TYPE_UINT16);
+
+        VkDescriptorSet sets[2] = {texture ? texture->set : targetAsTexture->maskSet,
+                                   maskTarget_ ? maskTarget_->maskSet : blankMask_->set};
+        vkCmdBindDescriptorSets(meshCommandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                meshPipelineLayout_, 0, 2, sets, 0, nullptr);
+
+        MeshPushConstants pc{};
+        std::memcpy(pc.uniformColor, uniformColor_, sizeof(uniformColor_));
+        // blendModulation_ 是 float[4]，初值全 1，无需判空
+        std::memcpy(pc.colorModulation, blendModulation_, sizeof(pc.colorModulation));
+        pc.viewportX = (float)currentTarget_->width;
+        pc.viewportY = (float)currentTarget_->height;
+        pc.enableMask = maskTarget_ ? 1.0f : 0.0f;
+        pc.enableColor = enableColor_ ? 1.0f : 0.0f;
+        pc.opa = blendOpacity_;
+        vkCmdPushConstants(meshCommandBuffer_, meshPipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(pc), &pc);
+
+        vkCmdDrawIndexed(meshCommandBuffer_, (uint32_t)(n * 6), 1, iBase, 0, 0);
+
+        meshVertexCursor_ += vertexBytes;
+        meshIndexCursor_ += indexBytes;
+        ++VkProf::Get().drawCalls;
+        VkProf::Get().quadCount += n;
+    }
 }
 
 //---------------------------------------------------------------------------
