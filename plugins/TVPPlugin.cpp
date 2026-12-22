@@ -207,6 +207,7 @@ void TVPLoadInternalPlugins()
     ncbAutoRegister::LoadModule(TJS_N("win32dialog.dll"));
     ncbAutoRegister::LoadModule(TJS_N("varfile.dll"));
     ncbAutoRegister::LoadModule(TJS_N("shrinkCopy.dll"));
+    ncbAutoRegister::LoadModule(TJS_N("krkrgles.dll"));
     ncbAutoRegister::LoadModule(TJS_N("krkrlive2d.dll"));
 }
 

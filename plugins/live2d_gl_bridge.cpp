@@ -620,6 +620,9 @@ extern "C" GLuint LoadKtxTexture(const uint8_t *data, size_t dataSize) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // 部分 mip 链（如仅 2 级）时设置 MAX_LEVEL，避免 Cubism 的 LINEAR_MIPMAP_LINEAR 采样判为不完全纹理而返回黑色。
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL,
+                    static_cast<GLint>(hdr->numberOfMipmapLevels > 0 ? hdr->numberOfMipmapLevels - 1 : 0));
 
     const bool compressed = (hdr->glType == 0 && hdr->glFormat == 0);
     const uint8_t *ptr = data + sizeof(KtxHeader) + hdr->bytesOfKeyValueData;
@@ -792,6 +795,7 @@ extern "C" GLuint LoadPngTexture(const uint8_t *data, size_t dataSize) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                  static_cast<GLsizei>(w), static_cast<GLsizei>(h),
                  0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
