@@ -2764,3 +2764,13 @@ void TVPReleaseGLContext()
     SDL_GL_MakeCurrent(tvp_window, NULL);
 #endif
 }
+
+// 插件临时切到自己的 EGL/GL 上下文（如 Live2D Cubism 离屏 ES3 上下文）后，
+// 恢复引擎自己的 GL 上下文。非 GL 后端时 tvp_glContext 为空，这里为 no-op。
+extern "C" void TVPPluginRestoreEngineGLContext()
+{
+    if (tvp_glContext && tvp_window)
+    {
+        SDL_GL_MakeCurrent(tvp_window, tvp_glContext);
+    }
+}

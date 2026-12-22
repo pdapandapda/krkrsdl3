@@ -27,3 +27,6 @@ ohos/entry/oh_modules/
 ohos/entry/build/
 ohos/.hvigor/
 ohos/.idea/
+# Live2D Cubism SDK（专有，本地放置）与由 SDK 着色器生成的嵌入头
+plugins/cubism/
+plugins/live2d_shaders_inc.h
