@@ -42,10 +42,31 @@ static tjs_error layeredwindowFunc(tTJSVariant* result,
     {
         const unsigned char* srow = src + (size_t)y * pitch;
         unsigned char* drow = flipped.data() + (size_t)(height - 1 - y) * rowBytes;
-        if (pitch == rowBytes)
-            std::memcpy(drow, srow, rowBytes);
-        else
-            std::memcpy(drow, srow, rowBytes);
+        for (int x = 0; x < width; x++)
+        {
+            unsigned a = srow[3];
+            if (a == 0)
+            {
+                drow[0] = drow[1] = drow[2] = drow[3] = 0;
+            }
+            else if (a == 255)
+            {
+                drow[0] = srow[0];
+                drow[1] = srow[1];
+                drow[2] = srow[2];
+                drow[3] = 255;
+            }
+            else
+            {
+                // 图层像素为直通 alpha，窗口贴图按预乘 alpha 混合
+                drow[0] = (unsigned char)((srow[0] * a + 127) / 255);
+                drow[1] = (unsigned char)((srow[1] * a + 127) / 255);
+                drow[2] = (unsigned char)((srow[2] * a + 127) / 255);
+                drow[3] = (unsigned char)a;
+            }
+            srow += 4;
+            drow += 4;
+        }
     }
     win->UpdateLayeredPixels(flipped.data(), rowBytes, width, height);
     return TJS_S_OK;

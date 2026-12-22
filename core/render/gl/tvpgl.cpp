@@ -10936,28 +10936,41 @@ extern "C"
         double gamp = data->GCeil - data->GFloor;
         double bamp = data->BCeil - data->BFloor;
 
-        double rgamma = data->RGamma == 0.0 ? DBL_MAX : 1.0 / data->RGamma;
-        double ggamma = data->GGamma == 0.0 ? DBL_MAX : 1.0 / data->GGamma;
-        double bgamma = data->BGamma == 0.0 ? DBL_MAX : 1.0 / data->BGamma;
+        // 原版 Kirikiri 2.x 约定：gamma == 0 表示极限提亮（非 0 输入 → ceil）。
+        // 旧实现把 0 当作 DBL_MAX，导致 rgamma=0 的高光/发光效果变成黑色阈值剪影
+        // （非 255 通道全部变 0，仅恰好 255 的通道保留），在小粥姐妹等特效脚本中
+        // 出现红白色块。这里显式按 gamma==0 → ceil 处理。
+        double rgamma = data->RGamma == 0.0 ? 0.0 : 1.0 / data->RGamma;
+        double ggamma = data->GGamma == 0.0 ? 0.0 : 1.0 / data->GGamma;
+        double bgamma = data->BGamma == 0.0 ? 0.0 : 1.0 / data->BGamma;
 
         int i;
         for (i = 0; i < 256; i++)
         {
             double rate = log((double)i / 255.0);
             int n;
-            n = (int)(exp(rate * rgamma) * ramp + 0.5 + (double)data->RFloor);
+            if (data->RGamma == 0.0)
+                n = (int)(i == 0 ? data->RFloor : data->RCeil);
+            else
+                n = (int)(exp(rate * rgamma) * ramp + 0.5 + (double)data->RFloor);
             if (n < 0)
                 n = 0;
             else if (n > 255)
                 n = 255;
             temp->R[i] = n;
-            n = (int)(exp(rate * ggamma) * gamp + 0.5 + (double)data->GFloor);
+            if (data->GGamma == 0.0)
+                n = (int)(i == 0 ? data->GFloor : data->GCeil);
+            else
+                n = (int)(exp(rate * ggamma) * gamp + 0.5 + (double)data->GFloor);
             if (n < 0)
                 n = 0;
             else if (n > 255)
                 n = 255;
             temp->G[i] = n;
-            n = (int)(exp(rate * bgamma) * bamp + 0.5 + (double)data->BFloor);
+            if (data->BGamma == 0.0)
+                n = (int)(i == 0 ? data->BFloor : data->BCeil);
+            else
+                n = (int)(exp(rate * bgamma) * bamp + 0.5 + (double)data->BFloor);
             if (n < 0)
                 n = 0;
             else if (n > 255)

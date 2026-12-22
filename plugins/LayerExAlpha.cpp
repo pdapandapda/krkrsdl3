@@ -5,6 +5,7 @@
 
 #include <ncbind/ncbind.hpp>
 #include "LayerExBase.hpp"
+#include "tjsNativeLayer.h"
 #include <algorithm>
 
 #define NCB_MODULE_NAME TJS_N("layerExAlpha.dll")
@@ -32,19 +33,14 @@ bool getLayerBuffer(const tTJSVariant& layer, LayerBufferInfo& info)
     iTJSDispatch2* obj = layer.AsObjectNoAddRef();
     if (!obj)
         return false;
-    tTJSVariant var;
-    if (TJS_FAILED(obj->PropGet(0, TJS_N("imageWidth"), NULL, &var, obj)))
+    tTJSNI_Layer* ni = nullptr;
+    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
+                                              (iTJSNativeInstance**)&ni)) || !ni)
         return false;
-    info.width = (int)var;
-    if (TJS_FAILED(obj->PropGet(0, TJS_N("imageHeight"), NULL, &var, obj)))
-        return false;
-    info.height = (int)var;
-    if (TJS_FAILED(obj->PropGet(0, TJS_N("mainImageBuffer"), NULL, &var, obj)))
-        return false;
-    info.buffer = (unsigned char*)(tjs_int64)var;
-    if (TJS_FAILED(obj->PropGet(0, TJS_N("mainImageBufferPitch"), NULL, &var, obj)))
-        return false;
-    info.pitch = (int)var;
+    info.width = (int)ni->GetImageWidth();
+    info.height = (int)ni->GetImageHeight();
+    info.buffer = (unsigned char*)ni->GetMainImagePixelBuffer();
+    info.pitch = ni->GetMainImagePixelBufferPitch();
     return info.buffer != nullptr;
 }
 
@@ -54,6 +50,22 @@ class layerExAlpha : public layerExBase_GL
 {
 public:
     layerExAlpha(DispatchT obj) : layerExBase_GL(obj) {}
+
+    // 原版 layerExBase_GL::reset() 只在软件渲染后端取得像素缓冲；
+    // 这里直接通过 Layer 原生实例取得 CPU 侧 MainImage 指针，
+    // 使得 Vulkan/GL 后端下这些像素操作同样生效
+    // （GetMainImagePixelBufferForWrite 会递增纹理内容版本，GPU 合成器据此重传）。
+    virtual void reset() override
+    {
+        _width = (GeometryT)_this->GetImageWidth();
+        _height = (GeometryT)_this->GetImageHeight();
+        _buffer = (BufferT)_this->GetMainImagePixelBufferForWrite();
+        _pitch = (PitchT)_this->GetMainImagePixelBufferPitch();
+        _clipLeft = (GeometryT)_this->GetClipLeft();
+        _clipTop = (GeometryT)_this->GetClipTop();
+        _clipWidth = (GeometryT)_this->GetClipWidth();
+        _clipHeight = (GeometryT)_this->GetClipHeight();
+    }
 
     // MaskRect(dstLeft, dstTop, maskLayer, maskLeft, maskTop, width, height, type)
     // type: 0=copy (change), 1=add, 2=sub, 3=mul
