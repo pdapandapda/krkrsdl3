@@ -985,14 +985,12 @@ bool Live2DCopyFBOToTjsLayer(unsigned int fbo, int srcW, int srcH, void *layerOb
     if (!dst) return false;
     const tjs_int pitch = layer->GetMainImagePixelBufferPitch();
 
+    // 引擎图层缓冲为 RGBA 字节序（0=R,1=G,2=B,3=A），与 glReadPixels(GL_RGBA) 一致，
+    // 只需垂直翻转行序，不能再交换 R/B。
     for (int y = 0; y < copyH; ++y) {
-        const uint32_t *srcRow =
-            reinterpret_cast<const uint32_t *>(rgba.data() + static_cast<size_t>(srcH - 1 - y) * srcW * 4);
-        uint32_t *dstRow = reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(y) * pitch);
-        for (int x = 0; x < copyW; ++x) {
-            const uint32_t v = srcRow[x]; // RGBA (little endian: R in low byte)
-            dstRow[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16);
-        }
+        const uint8_t *srcRow = rgba.data() + static_cast<size_t>(srcH - 1 - y) * srcW * 4;
+        uint8_t *dstRow = dst + static_cast<size_t>(y) * pitch;
+        std::memcpy(dstRow, srcRow, static_cast<size_t>(copyW) * 4);
     }
 
     layer->SetImageModified(true);
