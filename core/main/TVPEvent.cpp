@@ -12,6 +12,9 @@
 #include "NativeEventQueue.h"
 #include "Platform.h"
 #include "PlatformThread.h"
+#include "TVPSettings.h"
+
+#include <chrono>
 
 //---------------------------------------------------------------------------
 // tTVPEvent  : script event class
@@ -520,6 +523,49 @@ static bool _TVPDeliverAllEvents()
     return ret_value;
 }
 //---------------------------------------------------------------------------
+// -contfreq 限频（原版 Kirikiri Z 语义：限制 continuous handler / transition 的频率）。
+// 当前实现按 steady_clock 周期节流 TVPDeliverContinuousEvent；0 或不指定表示不限频。
+// 由于脚本可在运行时通过 System.setArgument("-contfreq", ...) 修改（游戏内“最大
+// フレームレート”菜单），这里每次投递前重新读取，参数变化时立即重置节拍。
+static bool TVPContinuousEventLimitAllows()
+{
+    static tjs_int lastFreq = -1;
+    static std::chrono::steady_clock::time_point nextTick;
+    static bool hasNextTick = false;
+
+    tjs_int freq = 0;
+    tTJSVariant val;
+    if (TVPGetCommandLine(TJS_N("-contfreq"), &val) && val.Type() != tvtVoid)
+        freq = static_cast<tjs_int>(val);
+    if (freq < 0)
+        freq = 0;
+
+    if (freq == 0)
+    {
+        lastFreq = 0;
+        hasNextTick = false;
+        return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (freq != lastFreq || !hasNextTick)
+    {
+        lastFreq = freq;
+        hasNextTick = true;
+        nextTick = now;
+    }
+    if (now < nextTick)
+        return false;
+
+    const auto period = std::chrono::microseconds(
+        std::max<tjs_int64>(1, 1000000 / static_cast<tjs_int64>(freq)));
+    nextTick += period;
+    if (nextTick <= now)
+        nextTick = now + period;
+    return true;
+}
+
+//---------------------------------------------------------------------------
 void TVPDeliverAllEvents()
 {
     bool r;
@@ -565,13 +611,18 @@ void TVPDeliverAllEvents()
         // process continuous events
         if (TVPProcessContinuousHandlerEventFlag)
         {
-            TVPProcessContinuousHandlerEventFlag = false; // processed
-            // XXX: strictly saying, we need something like InterlockedExchange
-            // to look/set this flag, because TVPProcessContinuousHandlerEventFlag
-            // may be accessed by another thread. But I have no dought about
-            // that no one does care of missing one event in rare race condition.
+            // -contfreq 限频：未到下一个周期时保留标志位，下一轮再投递；
+            // 不限频（默认 0）时与原行为完全一致。
+            if (TVPContinuousEventLimitAllows())
+            {
+                TVPProcessContinuousHandlerEventFlag = false; // processed
+                // XXX: strictly saying, we need something like InterlockedExchange
+                // to look/set this flag, because TVPProcessContinuousHandlerEventFlag
+                // may be accessed by another thread. But I have no dought about
+                // that no one does care of missing one event in rare race condition.
 
-            TVPDeliverContinuousEvent();
+                TVPDeliverContinuousEvent();
+            }
         }
         try
         {
