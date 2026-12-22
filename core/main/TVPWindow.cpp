@@ -103,11 +103,11 @@ TVPWindow::~TVPWindow()
 
     if (pSprite != NULL)
     {
+        // 无论 texture 是否已被解除借用而置空，都必须把本 sprite 从渲染列表摘除，
+        // 否则销毁后残留悬空指针，退出清理时触发 use-after-free / 堆破坏
+        krkrsdl3::TVPDepartTexture(pSprite);
         if (pSprite->texture != nullptr)
-        {
-            krkrsdl3::TVPDepartTexture(pSprite);
             krkrsdl3::TVPDestroyTexture(pSprite);
-        }
         delete pSprite;
         pSprite = nullptr;
     }

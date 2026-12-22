@@ -156,9 +156,13 @@ void TVPJoinTexture(TVPSprite* sp)
 void TVPDepartTexture(TVPSprite* sp)
 {
     tTVPCompositorLock lk;
+    // 必须按 sprite 指针本身匹配：GPU 后端下多个窗口 sprite 可能借用同一贴图
+    // （或 texture 字段已被 ReleaseBorrowedTexture 置空），按 texture 句柄匹配会
+    // 摘错条目，把已销毁窗口的裸 sprite 指针留在 renderTexture 里，退出时
+    // TVPClearAllTexture 解引用悬空指针 → 堆破坏。
     for (size_t i = 0; i < renderTexture.size(); i++)
     {
-        if (renderTexture.at(i)->texture == sp->texture)
+        if (renderTexture.at(i) == sp)
         {
             renderTexture.erase(renderTexture.begin() + i);
             break;
