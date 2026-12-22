@@ -101,14 +101,50 @@ static int TVPInternalEnumFonts(
                 ttstr fontname;
                 if (name.encoding_id == TT_MS_ID_UNICODE_CS)
                 {
-                    std::vector<tjs_char> tmp;
-                    int namelen = name.string_len / 2;
-                    tmp.resize(namelen + 1);
+                    // The string table stores UTF-16BE; the engine's tjs_char
+                    // strings are UTF-8, so convert instead of truncating each
+                    // UTF-16 code unit into one byte (which corrupted localized
+                    // family names such as 源ノ角ゴシック and made every font
+                    // lookup fall back to the default Droid Sans Fallback).
+                    std::string utf8;
+                    const int namelen = name.string_len / 2;
                     for (int j = 0; j < namelen; ++j)
                     {
-                        tmp[j] = (name.string[j * 2] << 8) | (name.string[j * 2 + 1]);
+                        unsigned int ch = (name.string[j * 2] << 8) | name.string[j * 2 + 1];
+                        if (ch >= 0xd800 && ch <= 0xdbff && j + 1 < namelen)
+                        {
+                            unsigned int low =
+                                (name.string[(j + 1) * 2] << 8) | name.string[(j + 1) * 2 + 1];
+                            if (low >= 0xdc00 && low <= 0xdfff)
+                            {
+                                ch = 0x10000 + ((ch - 0xd800) << 10) + (low - 0xdc00);
+                                ++j;
+                            }
+                        }
+                        if (ch < 0x80)
+                        {
+                            utf8 += static_cast<char>(ch);
+                        }
+                        else if (ch < 0x800)
+                        {
+                            utf8 += static_cast<char>(0xc0 | (ch >> 6));
+                            utf8 += static_cast<char>(0x80 | (ch & 0x3f));
+                        }
+                        else if (ch < 0x10000)
+                        {
+                            utf8 += static_cast<char>(0xe0 | (ch >> 12));
+                            utf8 += static_cast<char>(0x80 | ((ch >> 6) & 0x3f));
+                            utf8 += static_cast<char>(0x80 | (ch & 0x3f));
+                        }
+                        else
+                        {
+                            utf8 += static_cast<char>(0xf0 | (ch >> 18));
+                            utf8 += static_cast<char>(0x80 | ((ch >> 12) & 0x3f));
+                            utf8 += static_cast<char>(0x80 | ((ch >> 6) & 0x3f));
+                            utf8 += static_cast<char>(0x80 | (ch & 0x3f));
+                        }
                     }
-                    fontname = &tmp.front();
+                    fontname = utf8.c_str();
                 }
                 else
                 {

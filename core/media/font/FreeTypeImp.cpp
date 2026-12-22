@@ -24,6 +24,7 @@
 #endif
 #include <ft2build.h>
 #include FT_TRUETYPE_UNPATENTED_H
+#include FT_TRUETYPE_TABLES_H
 #include FT_SYNTHESIS_H
 #include FT_BITMAP_H
 #ifdef _MSC_VER
@@ -301,6 +302,29 @@ tFreeTypeFace::tFreeTypeFace(const ttstr& fontname, tjs_uint32 options) : FontNa
     }
     FTFace = Face->GetFTFace();
 
+    // ベースラインは OS/2 の typographic metrics を優先する。
+    // Source Han Sans などの CJK フォントは hhea の ascender/descender が
+    // line height 用に 1.16em / -0.32em と大きく、そのまま使うと文字が
+    // フォント高さの枠より下に描画されて下端が切れる。
+    // OS/2 の sTypoAscender/sTypoDescender は 0.88em / -0.12em で、
+    // 従来の日本語フォント (MTL 系など) と同じ 1em に収まる。
+    AscentUnits = FTFace->ascender;
+    DescentUnits = FTFace->descender;
+    if (FT_IS_SFNT(FTFace))
+    {
+        TT_OS2* os2 = static_cast<TT_OS2*>(FT_Get_Sfnt_Table(FTFace, ft_sfnt_os2));
+        if (os2 && os2->sTypoAscender > 0 && os2->sTypoDescender < 0)
+        {
+            tjs_int upem = FTFace->units_per_EM;
+            tjs_int span = os2->sTypoAscender - os2->sTypoDescender;
+            if (upem > 0 && span > upem / 2 && span <= upem + upem / 64)
+            {
+                AscentUnits = os2->sTypoAscender;
+                DescentUnits = os2->sTypoDescender;
+            }
+        }
+    }
+
     // マッピングを確認する
     if (FTFace->charmap == nullptr)
     {
@@ -518,7 +542,7 @@ tTVPCharacterData* tFreeTypeFace::GetGlyphFromCharcode(tjs_wchar code)
         // int baseline = (int)(FTFace->height + FTFace->descender) *
         // FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
         int baseline =
-            (int)(FTFace->ascender) * FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
+            (int)(AscentUnits) * FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
 
         glyph_bmp = new tTVPCharacterData(ft_bmp->buffer, ft_bmp->pitch, FTFace->glyph->bitmap_left,
                                           baseline - FTFace->glyph->bitmap_top, ft_bmp->width,
@@ -573,7 +597,7 @@ bool tFreeTypeFace::GetGlyphRectFromCharcode(tTVPRect& rt,
     if (!LoadGlyphSlotFromCharcode(code))
         return false;
 
-    int baseline = (int)(FTFace->ascender) * FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
+    int baseline = (int)(AscentUnits) * FTFace->size->metrics.y_ppem / FTFace->units_per_EM;
     /*
 FT_Render_Glyph でレンダリングしないと以下の各値は取得できない
 tjs_int t = baseline - FTFace->glyph->bitmap_top;

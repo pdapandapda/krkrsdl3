@@ -19,7 +19,7 @@ namespace krkrsdl3
 // 目标：让"窗口贴图合成"这一层不再依赖具体图形 API。
 // 当前实现的后端：
 //   - "software" : SDL 软渲染（各平台入口通过 PlatformView.h 的平台函数提供）
-//   - "opengl"   : OpenGL 3.3 Core / OpenGL ES 3.0（桌面 glad / 移动 GLES3）
+//   - "opengl"/"gles3"/"gles2" : 桌面 OpenGL Core / OpenGL ES 3.0 / OpenGL ES 2.0（运行时 GL 入口，见 krkr_gl.h）
 //   - "vulkan"   : Vulkan 1.0（SDL3 窗口表面，位于 environ/sdl3/render/）
 //   - "metal"    : 预留（未来 macOS，接口已按 Metal 适配设计，见 docs）
 //

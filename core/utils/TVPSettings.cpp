@@ -1,4 +1,7 @@
 #include "tjsCommHead.h"
+#if defined(_KRKRSDL3_LINUX)
+#include <unistd.h>
+#endif
 #include "TVPSettings.h"
 
 #include "TVPWindow.h"
@@ -93,104 +96,75 @@ static void TVPDetectRender()
     std::vector<std::string> backends = krkrsdl3::TVPListRenderBackends();
     auto hasBackend = [&backends](const char* name)
     { return std::find(backends.begin(), backends.end(), name) != backends.end(); };
-    // 选择编译后端
+
+    // 统一优先级：Vulkan > OpenGL ES 3 > OpenGL ES 2 > OpenGL > software
+    auto pickAuto = [&]() -> std::string
+    {
+        // 平台专属后端优先（macOS Metal / Windows D3D）
+        if (hasBackend("metal")) return "metal";
+        if (hasBackend("d3d11")) return "d3d11";
+        if (hasBackend("d3d12")) return "d3d12";
+        if (hasBackend("d3d9")) return "d3d9";
+        static const char* const kPriority[] = {"vulkan", "gles3", "gles2", "opengl", "software"};
+        for (const char* name : kPriority)
+        {
+            if (hasBackend(name))
+                return name;
+        }
+        return "software";
+    };
+    auto toLower = [](std::string v)
+    {
+        for (auto& c : v)
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        return v;
+    };
+
+    bool handled = false;
     tTJSVariant opt;
     TVPSettings.renderer = "software"; // 软渲染保底
     if (TVPGetCommandLine(TJS_N("-render"), &opt))
     {
-        ttstr str(opt);
-        if (str == TJS_N("opengl") || str == TJS_N("gl") || str == TJS_N("gpu"))
+        ttstr raw(opt);
+        std::string str = toLower(std::string(raw.AsStdString()));
+        std::string name;
+        if (str == "opengl" || str == "gl" || str == "gpu") name = "opengl";
+        else if (str == "vulkan" || str == "vk") name = "vulkan";
+        else if (str == "gles3" || str == "opengles3" || str == "es3" || str == "glesv3") name = "gles3";
+        else if (str == "gles2" || str == "opengles2" || str == "es2" || str == "glesv2") name = "gles2";
+        else if (str == "gles" || str == "opengles" || str == "gles1") name = "gles3";
+        else if (str == "software" || str == "sw" || str == "cpu") name = "software";
+        else if (str == "metal" || str == "mtl") name = "metal";
+        else if (str == "d3d11" || str == "d3d") name = "d3d11";
+        else if (str == "d3d12") name = "d3d12";
+        else if (str == "d3d9") name = "d3d9";
+
+        if (!name.empty())
         {
-            if (hasBackend("opengl"))
-                TVPSettings.renderer = "opengl";
+            handled = true;
+            if (hasBackend(name.c_str()))
+            {
+                TVPSettings.renderer = name;
+            }
             else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'opengl' is not available, using '")) +
+            {
+                TVPSettings.renderer = pickAuto();
+                TVPAddImportantLog(ttstr(TJS_N("Renderer '")) + ttstr(name.c_str()) +
+                                   TJS_N("' is not available, using '") +
                                    ttstr(TVPSettings.renderer) + TJS_N("'"));
+            }
         }
-        else if (str == TJS_N("vulkan") || str == TJS_N("vk"))
+        else if (str != "auto")
         {
-            if (hasBackend("vulkan"))
-                TVPSettings.renderer = "vulkan";
-            else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'vulkan' is not available, using '")) +
-                                   ttstr(TVPSettings.renderer) + TJS_N("'"));
-        }
-        else if (str == TJS_N("metal") || str == TJS_N("mtl"))
-        {
-            if (hasBackend("metal"))
-                TVPSettings.renderer = "metal";
-            else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'metal' is not available, using '")) +
-                                   ttstr(TVPSettings.renderer) + TJS_N("'"));
-        }
-        else if (str == TJS_N("d3d11") || str == TJS_N("d3d"))
-        {
-            if (hasBackend("d3d11"))
-                TVPSettings.renderer = "d3d11";
-            else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'd3d11' is not available, using '")) +
-                                   ttstr(TVPSettings.renderer) + TJS_N("'"));
-        }
-        else if (str == TJS_N("d3d12"))
-        {
-            if (hasBackend("d3d12"))
-                TVPSettings.renderer = "d3d12";
-            else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'd3d12' is not available, using '")) +
-                                   ttstr(TVPSettings.renderer) + TJS_N("'"));
-        }
-        else if (str == TJS_N("d3d9"))
-        {
-            if (hasBackend("d3d9"))
-                TVPSettings.renderer = "d3d9";
-            else
-                TVPAddImportantLog(ttstr(TJS_N("Renderer 'd3d9' is not available, using '")) +
-                                   ttstr(TVPSettings.renderer) + TJS_N("'"));
-        }
-        else if (str == TJS_N("software") || str == TJS_N("sw"))
-        {
-            TVPSettings.renderer = "software";
-        }
-        else
-        {
-            TVPAddImportantLog(ttstr(TJS_N("Unknown renderer '")) + str +
+            handled = true;
+            TVPSettings.renderer = pickAuto();
+            TVPAddImportantLog(ttstr(TJS_N("Unknown renderer '")) + raw +
                                TJS_N("', using default '") + ttstr(TVPSettings.renderer) +
                                TJS_N("'"));
         }
     }
-    else
-    // 未指定时自动选择
-    // 默认选择（无需做任何区分，编译时已确认平台）
-    // 优先判定平台相关后端，再判定通用后端
-    {
-        // Apple系列
-        if (hasBackend("metal"))
-            TVPSettings.renderer = "metal";
-        // Windows系列
-        else if (hasBackend("d3d11"))
-            TVPSettings.renderer = "d3d11";
-        else if (hasBackend("d3d12"))
-            TVPSettings.renderer = "d3d12";
-        else if (hasBackend("d3d9"))
-            TVPSettings.renderer = "d3d9";
-        // 通用系列
-#ifdef _KRKRSDL3_SWITCH
-        // Switch：NVK 原生 Vulkan 明显优于 EGL/GL 路径（G610 上 GL 会明显卡），
-        // 所以自动选择时优先 vulkan。从 hbmenu 直接启动（无 -render 参数）
-        // 走的就是这里，必须和 nxlink 测试时一致。
-        else if (hasBackend("vulkan"))
-            TVPSettings.renderer = "vulkan";
-        else if (hasBackend("opengl"))
-            TVPSettings.renderer = "opengl";
-#else
-        else if (hasBackend("opengl"))
-            TVPSettings.renderer = "opengl";
-        else if (hasBackend("vulkan"))
-            TVPSettings.renderer = "vulkan";
-#endif
-        else
-            TVPSettings.renderer = "software";
-    }
+    if (!handled)
+        TVPSettings.renderer = pickAuto();
     TVPAddImportantLog(ttstr("Selected Render: ") + TVPSettings.renderer);
 
     // 初始窗口尺寸：-window=WxH（默认 1280x720）
@@ -285,7 +259,23 @@ static ttstr TVPGetSaveDirArgument(int argc, char* argv[])
 bool TVPParseArguments(int argc, char* argv[])
 {
     // exeName
+#if defined(_KRKRSDL3_LINUX)
+    // 合并仓库适配：用 /proc/self/exe 的真实路径，避免以相对路径启动时
+    // TVPNativeExeDir 为空（随后拼接 Res/ 报 Not supported media type ""）。
+    {
+        char exe_path_buf[4096];
+        ssize_t exe_path_len = readlink("/proc/self/exe", exe_path_buf, sizeof(exe_path_buf) - 1);
+        if (exe_path_len > 0)
+        {
+            exe_path_buf[exe_path_len] = '\0';
+            TVPNativeExeName = ttstr(exe_path_buf);
+        }
+        else
+            TVPNativeExeName = argv[0];
+    }
+#else
     TVPNativeExeName = argv[0];
+#endif
     TVPNativeExeDir = TVPExtractStoragePath(TVPNativeExeName);
     TVPAddImportantLog(TVPFormatMessage("(info) Exe path : %1", TVPNativeExeName));
     // datas

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <string>
 #include <vector>
 
 #include "TVPCompositor.h"
@@ -14,9 +16,12 @@
 //   - 2D 网格渲染：一般贴图 + 离屏网格绘制（FBO 目标/蒙版/混合），
 //     由 emoteplayer 的 GL 渲染路径迁移而来（shader/FBO/蒙版语义保持一致）。
 //
-// 桌面（_KRKRSDL3_GL）  : OpenGL 3.3 Core，glad 加载
-// 移动 / Web / OHOS     : OpenGL ES 3.0，GLES3 头文件
-// 要求：所有调用发生前，平台入口必须已经创建并 MakeCurrent 了 GL 上下文。
+// 运行时支持三种配置（同一份代码，shader 与 GL 入口按 krkr_gl_profile() 选择）：
+//   "opengl" : 桌面 OpenGL Core（3.3 / 3.1 / 3.0 自动降级，GLSL 330 core / 140 / 130）
+//   "gles3"  : OpenGL ES 3.0（#version 300 es）
+//   "gles2"  : OpenGL ES 2.0（#version 100，VAO 走 OES_vertex_array_object）
+// 要求：所有调用发生前，平台入口必须已经创建并 MakeCurrent 了 GL 上下文，
+// 并已调用 krkrsdl3::krkr_gl_load(profile)。
 // 呈现（EndFrame）通过平台钩子 TVPSwapBuffersBackend() 完成。
 //---------------------------------------------------------------------------
 namespace krkrsdl3
@@ -24,10 +29,10 @@ namespace krkrsdl3
 class GLRenderBackend : public iTVPRenderBackend
 {
 public:
-    GLRenderBackend() = default;
+    explicit GLRenderBackend(const char* name = "opengl") : name_(name) {}
     ~GLRenderBackend() override;
 
-    const char* GetName() const override { return "opengl"; }
+    const char* GetName() const override { return name_.c_str(); }
     bool IsHardware() const override { return true; }
 
     // ---- 窗口贴图合成（iTVPRenderBackend）----
@@ -103,6 +108,12 @@ private:
     int locOvTexture_ = -1, locOvTint_ = -1;
     unsigned int overlayWhiteTex_ = 0;
 
+    std::string name_;
+    // ES2 上传子矩形时没有 GL_UNPACK_ROW_LENGTH：pitch 不紧密时暂存用
+    std::vector<uint8_t> uploadScratch_;
+    void UploadSubImage(int x, int y, int w, int h, const uint8_t* pixels, int pitch);
+    bool TexturesUseMipmap() const;
+
     // ---- 贴图（窗口贴图与一般贴图共用同一实现）----
     struct Texture
     {
@@ -128,7 +139,7 @@ private:
     {
         unsigned int fbo = 0;
         unsigned int colorTex = 0;
-        unsigned int depthTex = 0;
+        unsigned int depthRbo = 0; // 深度用 renderbuffer（GL/ES3/ES2 核心都支持）
         int width = 0, height = 0;
         Texture* texture = nullptr; // 颜色纹理的采样包装（注册在 textures_ 中）
         std::vector<uint8_t> readback; // LockTarget 回读缓冲

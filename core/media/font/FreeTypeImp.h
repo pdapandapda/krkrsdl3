@@ -52,6 +52,8 @@ class tFreeTypeFace
     tGlyphIndexToCharcodeVector*
         GlyphIndexToCharcodeVector; //!< グリフインデックスから文字コードへの変換マップ
     tjs_int Height;                 //!< フォントサイズ(高さ) in pixel
+    tjs_int AscentUnits;            //!< ベースラインまでの上昇分 (font units)
+    tjs_int DescentUnits;           //!< ベースラインからの下降分 (font units, 負値)
 
     tjs_uint (*UnicodeToLocalChar)(tjs_wchar in); //!< SJISなどをUnicodeに変換する関数
     tjs_wchar (*LocalCharToUnicode)(tjs_uint in); //!< UnicodeをSJISなどに変換する関数
@@ -86,7 +88,7 @@ public:
     {
         tjs_int ppem = FTFace->size->metrics.y_ppem;
         tjs_int upe = FTFace->units_per_EM;
-        return FTFace->ascender * ppem / upe;
+        return AscentUnits * ppem / upe;
     }
     void GetUnderline(tjs_int& pos, tjs_int& thickness) const
     {
@@ -94,7 +96,7 @@ public:
         tjs_int upe = FTFace->units_per_EM;
         tjs_int liney = 0; // 下線の位置
         tjs_int height = FT_PosToInt(FTFace->size->metrics.height);
-        liney = ((FTFace->ascender - FTFace->underline_position) * ppem) / upe;
+        liney = ((AscentUnits - FTFace->underline_position) * ppem) / upe;
         thickness = (FTFace->underline_thickness * ppem) / upe;
         if (thickness < 1)
             thickness = 1;
@@ -111,7 +113,7 @@ public:
         thickness = FTFace->underline_thickness * ppem / upe;
         if (thickness < 1)
             thickness = 1;
-        pos = FTFace->ascender * 7 * ppem / (10 * upe);
+        pos = AscentUnits * 7 * ppem / (10 * upe);
     }
     tTVPCharacterData* GetGlyphFromCharcode(tjs_wchar code);
     bool GetGlyphRectFromCharcode(struct tTVPRect& rt,

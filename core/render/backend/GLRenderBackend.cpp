@@ -1,14 +1,11 @@
 #include "GLRenderBackend.h"
 
+#include "krkr_gl.h"
+
 #include "tjsCommHead.h"
 
-#ifdef _KRKRSDL3_GL
-#include "glad/glad.h"
-#else
-#include <GLES3/gl3.h>
-#endif
-
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_set>
@@ -21,27 +18,56 @@
 //---------------------------------------------------------------------------
 // OpenGL / OpenGL ES 渲染后端（合并实现）
 //
-// 一个类同时承担两个角色（同一接口内，见 RenderBackend.h）：
-//   1. 窗口贴图合成后端——由 cpp/core/render/TVPCompositor.cpp
-//      的 GL 路径迁移而来（同样的 shader、同样的顶点数据、同样的纹理参数）。
-//   2. 2D 网格渲染器——由 cpp/plugins/emoteplayer/emoterunner.cpp
-//      的 GL 渲染路径迁移而来（同一套 shader、蒙版采样语义、bm 混合映射）。
-//
-// GPU 后端下窗口贴图与一般贴图就是同一套 GL 纹理函数
-// （CreateWindowTexture == CreateTexture 等），因此合并为一个类维护。
+// 同一份代码在运行时支持三种配置（由平台入口创建上下文后调用 krkr_gl_load 设置）：
+//   "opengl" : 桌面 OpenGL Core（3.3 / 3.1 / 3.0 自动降级，GLSL 330 core / 140 / 130）
+//   "gles3"  : OpenGL ES 3.0，shader 用 #version 300 es
+//   "gles2"  : OpenGL ES 2.0，shader 用 #version 100；VAO 走 GL_OES_vertex_array_object，
+//              无 GL_UNPACK_ROW_LENGTH（自行按紧密排列上传）、不做 NPOT mipmap
+// 1. 窗口贴图合成后端（原 TVPCompositor.cpp 的 GL 路径）
+// 2. 2D 网格渲染器（原 emoteplayer/emoterunner.cpp 的 GL 路径）
 //---------------------------------------------------------------------------
 namespace krkrsdl3
 {
 static std::unordered_set<std::string> sTVPGLExtensions;
 
-//---------------------------------------------------------------------------
-// 窗口合成 shader（330 core / 300 es）
-//---------------------------------------------------------------------------
-#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
-const char* kWindowVertexShaderSrc = R"(
-#version 330 core
-layout (location = 0) in vec3 aPos;
-layout (location = 1) in vec2 aTexCoord;
+namespace
+{
+inline bool IsES2Profile() { return krkr_gl_profile() == KRKR_GL_ES2; }
+inline bool IsDesktopProfile() { return krkr_gl_profile() == KRKR_GL_DESKTOP; }
+
+std::string GLSLPrefix()
+{
+    const int prof = krkr_gl_profile();
+    if (prof == KRKR_GL_ES2)
+        return "#version 100\n";
+    if (prof == KRKR_GL_ES3)
+        return "#version 300 es\nprecision highp float;\nprecision highp sampler2D;\n";
+    // 桌面 GL：按实际 GLSL 版本选 330 core / 140（后者覆盖 Mali-G610 的 OpenGL 3.1）
+    static int glslCode = 0;
+    if (glslCode == 0)
+    {
+        glslCode = 140;
+        const char* v = (const char*)glGetString(GL_SHADING_LANGUAGE_VERSION);
+        if (v)
+        {
+            int a = 0, b = 0;
+            if (sscanf(v, "%d.%d", &a, &b) == 2)
+                glslCode = a * 100 + b;
+        }
+    }
+    return (glslCode >= 330) ? "#version 330 core\n" : "#version 140\n";
+}
+
+std::string MakeShaderSource(const char* modernBody, const char* es2Body)
+{
+    if (IsES2Profile())
+        return GLSLPrefix() + es2Body;
+    return GLSLPrefix() + modernBody;
+}
+
+// ---- 窗口合成 shader ----
+const char* kWindowVSModern = R"SHDR(in vec3 aPos;
+in vec2 aTexCoord;
 out vec2 TexCoord;
 
 uniform vec2 windowSize;
@@ -56,23 +82,10 @@ void main()
     gl_Position = vec4(ndcPos, 0.0, 1.0);
     TexCoord = aTexCoord;
 }
-)";
-const char* kWindowFragmentShaderSrc = R"(
-#version 330 core
-out vec4 FragColor;
-in vec2 TexCoord;
-uniform sampler2D texture1;
-
-void main()
-{
-    FragColor = texture(texture1, TexCoord);
-}
-)";
-#else
-const char* kWindowVertexShaderSrc = R"(#version 300 es
-layout (location = 0) in vec3 aPos;
-layout (location = 1) in vec2 aTexCoord;
-out vec2 TexCoord;
+)SHDR";
+const char* kWindowVSEs2 = R"SHDR(attribute vec3 aPos;
+attribute vec2 aTexCoord;
+varying vec2 TexCoord;
 
 uniform vec2 windowSize;
 uniform vec2 texture_Position;
@@ -86,215 +99,202 @@ void main()
     gl_Position = vec4(ndcPos, 0.0, 1.0);
     TexCoord = aTexCoord;
 }
-)";
-const char* kWindowFragmentShaderSrc = R"(#version 300 es
-precision mediump float;
-out vec4 FragColor;
-in vec2 TexCoord;
+)SHDR";
+const char* kWindowFSModern = R"SHDR(in vec2 TexCoord;
 uniform sampler2D texture1;
+out vec4 FragColor;
 
 void main()
 {
     FragColor = texture(texture1, TexCoord);
 }
-)";
-#endif
+)SHDR";
+const char* kWindowFSEs2 = R"SHDR(precision mediump float;
+varying vec2 TexCoord;
+uniform sampler2D texture1;
 
-//---------------------------------------------------------------------------
-// 2D 网格 shader（330 core / 100 es）
-//---------------------------------------------------------------------------
-#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
-const char* kMeshVertexShaderSrc = R"(
-            #version 330 core
-            layout (location = 0) in vec2 aPos;
-            layout (location = 1) in vec2 aTexCoord;
-            out vec2 texCoord;
+void main()
+{
+    gl_FragColor = texture2D(texture1, TexCoord);
+}
+)SHDR";
 
-            void main()
-            {
-                gl_Position = vec4(aPos.xy, 0.0, 1.0);
-                texCoord = aTexCoord;
-            }
-            )";
-const char* kMeshFragmentShaderSrc = R"(
-            #version 330 core
-            out vec4 FragColor;
-            in vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform bool enableMask;
-            uniform vec2 viewportSize;
-            uniform sampler2D maskTexture;
-            uniform float opa;
-            uniform bool enableColor;
-            uniform vec4 uniformColor;
-            uniform vec4 colorModulation;
-            void main()
-            {
-                vec4 maskColor = vec4(1.0f);
-                if (enableMask) {
-                    vec2 normalizedCoord = gl_FragCoord.xy / viewportSize;
-                    maskColor = texture(maskTexture, normalizedCoord);
-                }
+// ---- 2D 网格 shader ----
+const char* kMeshVSModern = R"SHDR(in vec2 aPos;
+in vec2 aTexCoord;
+out vec2 texCoord;
 
-                vec4 color = texture(texture1, texCoord);
-                if (enableMask && maskColor.a < 0.5) {
-                    discard;
-                } else {
-                    if(enableColor)
-                    {
-                        color = vec4(uniformColor.xyz, uniformColor.a * color.a);
-                    }
-                    color *= colorModulation;
-                    color.a = color.a * opa;
-                    FragColor = vec4(color.rgba);
-                }
-            }
-        )";
-#else
-const char* kMeshVertexShaderSrc = R"(#version 100
-            attribute vec2 aPos;
-            attribute vec2 aTexCoord;
-            varying vec2 texCoord;
+void main()
+{
+    gl_Position = vec4(aPos.xy, 0.0, 1.0);
+    texCoord = aTexCoord;
+}
+)SHDR";
+const char* kMeshVSEs2 = R"SHDR(attribute vec2 aPos;
+attribute vec2 aTexCoord;
+varying vec2 texCoord;
 
-            void main()
-            {
-                gl_Position = vec4(aPos.xy, 0.0, 1.0);
-                texCoord = aTexCoord;
-            }
-            )";
-const char* kMeshFragmentShaderSrc = R"(#version 100
-            precision mediump float;
-            varying vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform bool enableMask;
-            uniform vec2 viewportSize;
-            uniform sampler2D maskTexture;
-            uniform float opa;
-            uniform bool enableColor;
-            uniform vec4 uniformColor;
-            uniform vec4 colorModulation;
-            void main()
-            {
-                vec4 maskColor = vec4(1.0);
-                if (enableMask) {
-                    vec2 normalizedCoord = gl_FragCoord.xy / viewportSize;
-                    maskColor = texture2D(maskTexture, normalizedCoord);
-                }
+void main()
+{
+    gl_Position = vec4(aPos.xy, 0.0, 1.0);
+    texCoord = aTexCoord;
+}
+)SHDR";
+const char* kMeshFSModern = R"SHDR(in vec2 texCoord;
+out vec4 FragColor;
+uniform sampler2D texture1;
+uniform bool enableMask;
+uniform vec2 viewportSize;
+uniform sampler2D maskTexture;
+uniform float opa;
+uniform bool enableColor;
+uniform vec4 uniformColor;
+uniform vec4 colorModulation;
+void main()
+{
+    vec4 maskColor = vec4(1.0);
+    if (enableMask) {
+        vec2 normalizedCoord = gl_FragCoord.xy / viewportSize;
+        maskColor = texture(maskTexture, normalizedCoord);
+    }
 
-                vec4 color = texture2D(texture1, texCoord);
-                if (enableMask && maskColor.a < 0.5) {
-                    discard;
-                } else {
-                    if(enableColor)
-                    {
-                        color = vec4(uniformColor.xyz, uniformColor.a * color.a);
-                    }
-                    color *= colorModulation;
-                    color.a = color.a * opa;
-                    gl_FragColor = color;
-                }
-            }
-        )";
-#endif
+    vec4 color = texture(texture1, texCoord);
+    if (enableMask && maskColor.a < 0.5) {
+        discard;
+    } else {
+        if (enableColor)
+        {
+            color = vec4(uniformColor.xyz, uniformColor.a * color.a);
+        }
+        color *= colorModulation;
+        color.a = color.a * opa;
+        FragColor = color;
+    }
+}
+)SHDR";
+const char* kMeshFSEs2 = R"SHDR(precision mediump float;
+varying vec2 texCoord;
+uniform sampler2D texture1;
+uniform bool enableMask;
+uniform vec2 viewportSize;
+uniform sampler2D maskTexture;
+uniform float opa;
+uniform bool enableColor;
+uniform vec4 uniformColor;
+uniform vec4 colorModulation;
+void main()
+{
+    vec4 maskColor = vec4(1.0);
+    if (enableMask) {
+        vec2 normalizedCoord = gl_FragCoord.xy / viewportSize;
+        maskColor = texture2D(maskTexture, normalizedCoord);
+    }
 
-//---------------------------------------------------------------------------
-// Layer 合成 shader（330 core / 100 es）
-// 混合状态由 SetBlend 设置；本 shader 只负责按方法变换采样颜色：
-//   BM_ALPHA/CONSTALPHA：alpha 通道按软件 (x * opa8) >> 8 语义折算
-//     （×255/256 模拟 >>8 的截断），作为 SRC_ALPHA 混合因子
-//   BM_ADD_RM：RGB 按 opa 缩放（alpha 通道置 0 → 饱和加不影响目标 alpha）
-//   BM_SUB/MUL：RGB = 1-(1-src)*opa（软件 255-(255-src)*opa8>>8 语义）
-//   BM_FILL：直接输出 uniformColor
-//---------------------------------------------------------------------------
-#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
-const char* kLayerFragmentShaderSrc = R"(
-            #version 330 core
-            out vec4 FragColor;
-            in vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform int method;
-            uniform float opa;
-            uniform vec4 uniformColor;
-            void main()
-            {
-                vec4 c = texture(texture1, texCoord);
-                if (method == 7) {
-                    c = uniformColor;
-                } else if (method == 2) {
-                    c.a = floor(opa * 255.0 * (255.0 / 256.0)) / 255.0;
-                } else if (method == 1) {
-                    c.a = floor(c.a * opa * 255.0 * (255.0 / 256.0)) / 255.0;
-                } else if (method == 3) {
-                    c.rgb = c.rgb * opa * (255.0 / 256.0);
-                    c.a = 0.0;
-                } else if (method == 4 || method == 5 || method == 6) {
-                    c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
-                } else if (method == 9) {
-                    c.a = 1.0;
-                }
-                FragColor = c;
-            }
-        )";
-#else
-const char* kLayerFragmentShaderSrc = R"(#version 100
-            precision mediump float;
-            varying vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform int method;
-            uniform float opa;
-            uniform vec4 uniformColor;
-            void main()
-            {
-                vec4 c = texture2D(texture1, texCoord);
-                if (method == 7) {
-                    c = uniformColor;
-                } else if (method == 2) {
-                    c.a = floor(opa * 255.0 * (255.0 / 256.0)) / 255.0;
-                } else if (method == 1) {
-                    c.a = floor(c.a * opa * 255.0 * (255.0 / 256.0)) / 255.0;
-                } else if (method == 3) {
-                    c.rgb = c.rgb * opa * (255.0 / 256.0);
-                    c.a = 0.0;
-                } else if (method == 4 || method == 5 || method == 6) {
-                    c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
-                } else if (method == 9) {
-                    c.a = 1.0;
-                }
-                gl_FragColor = c;
-            }
-        )";
-#endif
+    vec4 color = texture2D(texture1, texCoord);
+    if (enableMask && maskColor.a < 0.5) {
+        discard;
+    } else {
+        if (enableColor)
+        {
+            color = vec4(uniformColor.xyz, uniformColor.a * color.a);
+        }
+        color *= colorModulation;
+        color.a = color.a * opa;
+        gl_FragColor = color;
+    }
+}
+)SHDR";
 
-//---------------------------------------------------------------------------
-// 覆盖层 shader（FPS 方块 / 虚拟光标位图）
-//
-// 顶点复用 kMeshVertexShaderSrc（NDC 位置 + UV，输出 texCoord）。这里只做
-// "采样纹理 × 染色"，不碰蒙版/混合模式 —— 覆盖层永远是直通 alpha 叠加。
-//---------------------------------------------------------------------------
-#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
-const char* kOverlayFragmentShaderSrc = R"(
-            #version 330 core
-            out vec4 FragColor;
-            in vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform vec4 tint;
-            void main()
-            {
-                FragColor = texture(texture1, texCoord) * tint;
-            }
-        )";
-#else
-const char* kOverlayFragmentShaderSrc = R"(#version 100
-            precision mediump float;
-            varying vec2 texCoord;
-            uniform sampler2D texture1;
-            uniform vec4 tint;
-            void main()
-            {
-                gl_FragColor = texture2D(texture1, texCoord) * tint;
-            }
-        )";
-#endif
+// ---- Layer 合成 shader ----
+const char* kLayerFSModern = R"SHDR(in vec2 texCoord;
+out vec4 FragColor;
+uniform sampler2D texture1;
+uniform int method;
+uniform float opa;
+uniform vec4 uniformColor;
+void main()
+{
+    vec4 c = texture(texture1, texCoord);
+    if (method == 7) {
+        c = uniformColor;
+    } else if (method == 2) {
+        c.a = floor(opa * 255.0 * (255.0 / 256.0)) / 255.0;
+    } else if (method == 1) {
+        c.a = floor(c.a * opa * 255.0 * (255.0 / 256.0)) / 255.0;
+    } else if (method == 3) {
+        c.rgb = c.rgb * opa * (255.0 / 256.0);
+        c.a = 0.0;
+    } else if (method == 4 || method == 5 || method == 6) {
+        c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
+    } else if (method == 9) {
+        c.a = 1.0;
+    }
+    FragColor = c;
+}
+)SHDR";
+const char* kLayerFSEs2 = R"SHDR(precision mediump float;
+varying vec2 texCoord;
+uniform sampler2D texture1;
+uniform int method;
+uniform float opa;
+uniform vec4 uniformColor;
+void main()
+{
+    vec4 c = texture2D(texture1, texCoord);
+    if (method == 7) {
+        c = uniformColor;
+    } else if (method == 2) {
+        c.a = floor(opa * 255.0 * (255.0 / 256.0)) / 255.0;
+    } else if (method == 1) {
+        c.a = floor(c.a * opa * 255.0 * (255.0 / 256.0)) / 255.0;
+    } else if (method == 3) {
+        c.rgb = c.rgb * opa * (255.0 / 256.0);
+        c.a = 0.0;
+    } else if (method == 4 || method == 5 || method == 6) {
+        c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
+    } else if (method == 9) {
+        c.a = 1.0;
+    }
+    gl_FragColor = c;
+}
+)SHDR";
+
+// ---- 覆盖层 shader（顶点复用 mesh VS）----
+const char* kOverlayFSModern = R"SHDR(in vec2 texCoord;
+out vec4 FragColor;
+uniform sampler2D texture1;
+uniform vec4 tint;
+void main()
+{
+    FragColor = texture(texture1, texCoord) * tint;
+}
+)SHDR";
+const char* kOverlayFSEs2 = R"SHDR(precision mediump float;
+varying vec2 texCoord;
+uniform sampler2D texture1;
+uniform vec4 tint;
+void main()
+{
+    gl_FragColor = texture2D(texture1, texCoord) * tint;
+}
+)SHDR";
+
+const char* WindowVS() { static const std::string s = MakeShaderSource(kWindowVSModern, kWindowVSEs2); return s.c_str(); }
+const char* WindowFS() { static const std::string s = MakeShaderSource(kWindowFSModern, kWindowFSEs2); return s.c_str(); }
+const char* MeshVS() { static const std::string s = MakeShaderSource(kMeshVSModern, kMeshVSEs2); return s.c_str(); }
+const char* MeshFS() { static const std::string s = MakeShaderSource(kMeshFSModern, kMeshFSEs2); return s.c_str(); }
+const char* LayerFS() { static const std::string s = MakeShaderSource(kLayerFSModern, kLayerFSEs2); return s.c_str(); }
+const char* OverlayFS() { static const std::string s = MakeShaderSource(kOverlayFSModern, kOverlayFSEs2); return s.c_str(); }
+
+inline bool HasGLExtension(const char* name) { return sTVPGLExtensions.find(name) != sTVPGLExtensions.end(); }
+
+// 顶点属性固定位置：location 0 = aPos，location 1 = aTexCoord
+inline void BindAttribLocations(GLuint prog)
+{
+    glBindAttribLocation(prog, 0, "aPos");
+    glBindAttribLocation(prog, 1, "aTexCoord");
+}
+} // namespace
 
 namespace
 {
@@ -352,8 +352,8 @@ GLRenderBackend::~GLRenderBackend()
             glDeleteFramebuffers(1, &t->fbo);
         if (t->colorTex)
             glDeleteTextures(1, &t->colorTex);
-        if (t->depthTex)
-            glDeleteTextures(1, &t->depthTex);
+        if (t->depthRbo)
+            glDeleteRenderbuffers(1, &t->depthRbo);
         delete t;
     }
     targets_.clear();
@@ -389,12 +389,16 @@ GLRenderBackend::Target* GLRenderBackend::FindTarget(void* handle) const
 
 void GLRenderBackend::FetchInfo()
 {
+    sTVPGLExtensions.clear();
     const GLubyte* vendor = glGetString(GL_VENDOR);
     const GLubyte* renderer = glGetString(GL_RENDERER);
     const GLubyte* version = glGetString(GL_VERSION);
     const GLubyte* glslVersion = glGetString(GL_SHADING_LANGUAGE_VERSION);
 
-    ttstr log(TJS_N("OpenGL Vendor: "));
+    ttstr log(TJS_N("OpenGL Profile: "));
+    log += ttstr(krkr_gl_profile_name());
+    TVPAddImportantLog(log);
+    log = TJS_N("OpenGL Vendor: ");
     log += ttstr((const char*)vendor) + TJS_N(" / ") + ttstr((const char*)renderer);
     TVPAddImportantLog(log);
     log = TJS_N("OpenGL Version: ") + ttstr((const char*)version);
@@ -402,14 +406,41 @@ void GLRenderBackend::FetchInfo()
     log = TJS_N("GLSL Version: ") + ttstr((const char*)glslVersion);
     TVPAddImportantLog(log);
 
-    GLint numExtensions;
-    glGetIntegerv(GL_NUM_EXTENSIONS, &numExtensions);
-    log = TJS_N("OpenGL extensions (") + ttstr(numExtensions) + TJS_N("):");
-    for (int i = 0; i < numExtensions; i++)
+    log = TJS_N("OpenGL extensions:");
+    if (IsES2Profile() || !g_glGetStringi)
     {
-        const GLubyte* ext = glGetStringi(GL_EXTENSIONS, i);
-        sTVPGLExtensions.emplace(std::string((const char*)ext));
-        log += " " + ttstr((const char*)ext);
+        // GLES2 只能用 glGetString(GL_EXTENSIONS)（空格分隔的单个字符串）
+        const GLubyte* exts = glGetString(GL_EXTENSIONS);
+        if (exts)
+        {
+            std::string all((const char*)exts);
+            size_t pos = 0;
+            while (pos < all.size())
+            {
+                size_t end = all.find(' ', pos);
+                if (end == std::string::npos) end = all.size();
+                if (end > pos)
+                {
+                    std::string e = all.substr(pos, end - pos);
+                    sTVPGLExtensions.emplace(e);
+                    log += " " + ttstr(e.c_str());
+                }
+                pos = end + 1;
+            }
+        }
+    }
+    else
+    {
+        GLint numExtensions = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &numExtensions);
+        log += " (" + ttstr((int)numExtensions) + "):";
+        for (int i = 0; i < numExtensions; i++)
+        {
+            const GLubyte* ext = glGetStringi(GL_EXTENSIONS, i);
+            if (!ext) continue;
+            sTVPGLExtensions.emplace(std::string((const char*)ext));
+            log += " " + ttstr((const char*)ext);
+        }
     }
     TVPAddImportantLog(log);
 }
@@ -423,11 +454,12 @@ bool GLRenderBackend::EnsureResources()
         return true;
 
     // 创建 shader program
-    GLuint vs = CompileShader(GL_VERTEX_SHADER, kWindowVertexShaderSrc);
-    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, kWindowFragmentShaderSrc);
+    GLuint vs = CompileShader(GL_VERTEX_SHADER, WindowVS());
+    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, WindowFS());
     GLuint prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    BindAttribLocations(prog);
     glLinkProgram(prog);
     GLint success;
     glGetProgramiv(prog, GL_LINK_STATUS, &success);
@@ -456,7 +488,7 @@ bool GLRenderBackend::EnsureResources()
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
     // EBO
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-    unsigned int indices[] = {
+    uint16_t indices[] = {
         0, 1, 2, // 第一个三角形
         2, 3, 0  // 第二个三角形
     };
@@ -518,7 +550,7 @@ void GLRenderBackend::DrawWindowTexture(void* handle, float posX, float posY, fl
     // 与原始实现一致：以归一化坐标传给 shader
     glUniform2f(locPosition, posX / w, posY / h);
     glUniform2f(locSize, width / w, height / h);
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
 }
 
 //---------------------------------------------------------------------------
@@ -547,6 +579,40 @@ void* GLRenderBackend::CreateWindowTexture(int width, int height)
     return texture;
 }
 
+bool GLRenderBackend::TexturesUseMipmap() const
+{
+    // GLES2 的 NPOT 纹理不允许 mipmap（会变成不完整纹理采样为黑），统一退回线性过滤
+    return !IsES2Profile();
+}
+
+// 上传 RGBA 子矩形。GLES2 没有 GL_UNPACK_ROW_LENGTH：pitch 不紧密时按行拷到
+// 暂存缓冲；桌面 GL / GLES3 直接用像素存储参数。
+void GLRenderBackend::UploadSubImage(int x, int y, int w, int h,
+                                     const uint8_t* pixels, int pitch)
+{
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (IsES2Profile())
+    {
+        const size_t rowBytes = (size_t)w * 4;
+        if ((size_t)pitch != rowBytes)
+        {
+            uploadScratch_.resize(rowBytes * (size_t)h);
+            for (int r = 0; r < h; ++r)
+                std::memcpy(uploadScratch_.data() + (size_t)r * rowBytes,
+                            pixels + (size_t)r * pitch, rowBytes);
+            pixels = uploadScratch_.data();
+        }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    }
+    else
+    {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
+
 void GLRenderBackend::UpdateWindowTexture(void* handle, const uint8_t* buff, int width, int height, int pitch)
 {
     ensureGLCurrent();
@@ -554,11 +620,7 @@ void GLRenderBackend::UpdateWindowTexture(void* handle, const uint8_t* buff, int
     if (!texture || !buff || width <= 0 || height <= 0)
         return;
     glBindTexture(GL_TEXTURE_2D, texture->id);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, buff);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    UploadSubImage(0, 0, width, height, buff, pitch);
     // 不生成 mipmap（见 CreateWindowTexture）。
     // 一般贴图（CreateTexture/UpdateTexture）保持原行为，emote 网格缩小采样还要用。
 }
@@ -577,11 +639,12 @@ bool GLRenderBackend::EnsureMeshProgram()
     if (program_ != 0 && glIsProgram(program_) == GL_TRUE)
         return true;
 
-    unsigned int vs = CompileShader(GL_VERTEX_SHADER, kMeshVertexShaderSrc);
-    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, kMeshFragmentShaderSrc);
+    unsigned int vs = CompileShader(GL_VERTEX_SHADER, MeshVS());
+    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, MeshFS());
     unsigned int prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    BindAttribLocations(prog);
     glLinkProgram(prog);
     int success = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &success);
@@ -619,11 +682,12 @@ bool GLRenderBackend::EnsureLayerProgram()
     if (programLayer_ != 0 && glIsProgram(programLayer_) == GL_TRUE)
         return true;
 
-    unsigned int vs = CompileShader(GL_VERTEX_SHADER, kMeshVertexShaderSrc);
-    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, kLayerFragmentShaderSrc);
+    unsigned int vs = CompileShader(GL_VERTEX_SHADER, MeshVS());
+    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, LayerFS());
     unsigned int prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    BindAttribLocations(prog);
     glLinkProgram(prog);
     int success = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &success);
@@ -674,21 +738,20 @@ void* GLRenderBackend::CreateTarget(int width, int height)
     target->texture->height = height;
     textures_.push_back(target->texture);
 
-    // 深度纹理
-    glGenTextures(1, &target->depthTex);
-    glBindTexture(GL_TEXTURE_2D, target->depthTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT,
-                 GL_UNSIGNED_INT, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    // 深度用 renderbuffer（桌面 GL / GLES3 / GLES2 核心都支持，不需要深度纹理扩展）
+    GLenum depthFormat = GL_DEPTH_COMPONENT24;
+    if (IsES2Profile() && !HasGLExtension("GL_OES_depth24"))
+        depthFormat = GL_DEPTH_COMPONENT16;
+    glGenRenderbuffers(1, &target->depthRbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, target->depthRbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, depthFormat, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
     // FBO
     glGenFramebuffers(1, &target->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->colorTex, 0);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, target->depthTex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, target->depthRbo);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
     {
         TVPConsoleLog("GLRenderBackend framebuffer incomplete!");
@@ -718,7 +781,7 @@ void GLRenderBackend::DestroyTarget(void* handle)
     }
     glDeleteFramebuffers(1, &target->fbo);
     glDeleteTextures(1, &target->colorTex);
-    glDeleteTextures(1, &target->depthTex);
+    glDeleteRenderbuffers(1, &target->depthRbo);
     if (target->texture)
     {
         for (size_t i = 0; i < textures_.size(); i++)
@@ -746,16 +809,15 @@ void GLRenderBackend::SetTarget(void* handle)
     glBindFramebuffer(GL_FRAMEBUFFER, currentTarget_->fbo);
     glViewport(0, 0, currentTarget_->width, currentTarget_->height);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-#if defined(_KRKRSDL3_GL) && _KRKRSDL3_GL
-    glClearDepth(-1.0f);
-#else
-    glClearDepthf(-1.0f);
-#endif
+    if (IsDesktopProfile())
+        glClearDepth(-1.0);
+    else
+        glClearDepthf(-1.0f);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_GEQUAL);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glBlendEquation(GL_FUNC_ADD);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     glUseProgram(program_);
     glBindVertexArray(vao_);
 }
@@ -846,11 +908,7 @@ void GLRenderBackend::UpdateTargetTexture(void* handle,
     if (!target || !pixels)
         return;
     glBindTexture(GL_TEXTURE_2D, target->colorTex);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    UploadSubImage(0, 0, width, height, pixels, pitch);
 }
 
 //---------------------------------------------------------------------------
@@ -869,7 +927,8 @@ void* GLRenderBackend::CreateTexture(int width, int height)
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    TexturesUseMipmap() ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     textures_.push_back(texture);
     return texture;
@@ -882,12 +941,9 @@ void GLRenderBackend::UpdateTexture(void* handle, const uint8_t* pixels, int wid
     if (!texture || !pixels)
         return;
     glBindTexture(GL_TEXTURE_2D, texture->id);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glGenerateMipmap(GL_TEXTURE_2D); // 与迁移前 emoteplayer 行为一致
+    UploadSubImage(0, 0, width, height, pixels, pitch);
+    if (TexturesUseMipmap())
+        glGenerateMipmap(GL_TEXTURE_2D); // 与迁移前 emoteplayer 行为一致
 }
 
 void GLRenderBackend::UploadTextureRect(void* handle, int x, int y, int width, int height,
@@ -900,12 +956,9 @@ void GLRenderBackend::UploadTextureRect(void* handle, int x, int y, int width, i
     if (!texture || !pixels || width <= 0 || height <= 0)
         return;
     glBindTexture(GL_TEXTURE_2D, texture->id);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / 4);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glGenerateMipmap(GL_TEXTURE_2D); // 保持采样行为（MIN_FILTER 用 mipmap）
+    UploadSubImage(x, y, width, height, pixels, pitch);
+    if (TexturesUseMipmap())
+        glGenerateMipmap(GL_TEXTURE_2D); // 保持采样行为（MIN_FILTER 用 mipmap）
 }
 
 void GLRenderBackend::DestroyTexture(void* handle)
@@ -973,11 +1026,11 @@ void GLRenderBackend::applyEmoteBlend(int mode, const float* uniformColor)
         case 1:
         case 4:
             glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case 21:
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
     }
 }
@@ -1184,7 +1237,7 @@ void GLRenderBackend::applyRMBlend(int method, float opacity, const float* unifo
         std::memcpy(layerUniformColor_, uniformColor, sizeof(layerUniformColor_));
 
     // 各方法对应的固定函数混合状态（与软件 RenderManager bm* 语义一致）：
-    glBlendEquation(GL_FUNC_ADD);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     switch (method)
     {
         case iTVPRenderBackend::BM_COPY:
@@ -1199,49 +1252,49 @@ void GLRenderBackend::applyRMBlend(int method, float opacity, const float* unifo
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA,
                                 GL_ONE_MINUS_SRC_ALPHA);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case iTVPRenderBackend::BM_ADD_RM:
             // 饱和加（含 alpha 通道由 shader 置 0 保证目标 alpha 不变）
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_ONE);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case iTVPRenderBackend::BM_SUB:
             // 饱和减（REVERSE_SUBTRACT：dst - src，输出钳制到 [0,1]）
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_ONE);
-            glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+            glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT);
             break;
         case iTVPRenderBackend::BM_MUL_RM:
             // dest.rgb *= src.rgb；alpha 清 0（软件 MulBlend 语义）
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ZERO, GL_ZERO);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case iTVPRenderBackend::BM_MUL_HDA:
             // dest.rgb *= src.rgb；alpha 保留（MulBlend_HDA）
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_DST_COLOR, GL_ZERO, GL_ONE, GL_ZERO);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case iTVPRenderBackend::BM_COPYCOLOR:
             // dest = (dest & A) | (src & RGB)
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         case iTVPRenderBackend::BM_COPYMASK:
             // dest = (dest & RGB) | (src & A)
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         default:
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA,
                                 GL_ONE_MINUS_SRC_ALPHA);
-            glBlendEquation(GL_FUNC_ADD);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
     }
 }
@@ -1339,11 +1392,12 @@ bool GLRenderBackend::EnsureOverlayProgram()
     if (overlayProgram_ != 0 && glIsProgram(overlayProgram_) == GL_TRUE)
         return true;
 
-    unsigned int vs = CompileShader(GL_VERTEX_SHADER, kMeshVertexShaderSrc);
-    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, kOverlayFragmentShaderSrc);
+    unsigned int vs = CompileShader(GL_VERTEX_SHADER, MeshVS());
+    unsigned int fs = CompileShader(GL_FRAGMENT_SHADER, OverlayFS());
     unsigned int prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
+    BindAttribLocations(prog);
     glLinkProgram(prog);
     int success = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &success);
@@ -1484,7 +1538,7 @@ bool checkGLExtension(const std::string& extname)
 } // namespace krkrsdl3
 
 //---------------------------------------------------------------------------
-// 静态注册：合并后端（窗口合成 + 2D 网格）一次性注册
+// 静态注册：合并后端（窗口合成 + 2D 网格）一次性注册三种运行时配置
 //---------------------------------------------------------------------------
 namespace
 {
@@ -1492,12 +1546,24 @@ struct GLRenderBackendAutoRegister
 {
     GLRenderBackendAutoRegister()
     {
-        krkrsdl3::TVPRenderBackendDesc desc;
-        desc.name = "opengl";
-        desc.description = "OpenGL 3.3 Core / OpenGL ES 3.0";
-        desc.probe = nullptr; // 编译进来即可用（上下文由平台入口创建）
-        desc.create = nullptr;
-        krkrsdl3::TVPRegisterRenderBackend(desc);
+        static const struct
+        {
+            const char* name;
+            const char* description;
+        } kVariants[] = {
+            {"opengl", "OpenGL Core (desktop: 3.3 / 3.1 / 3.0)"},
+            {"gles3", "OpenGL ES 3.0"},
+            {"gles2", "OpenGL ES 2.0"},
+        };
+        for (const auto& v : kVariants)
+        {
+            krkrsdl3::TVPRenderBackendDesc desc{};
+            desc.name = v.name;
+            desc.description = v.description;
+            desc.probe = nullptr; // 编译进来即可用（上下文由平台入口创建）
+            desc.create = nullptr;
+            krkrsdl3::TVPRegisterRenderBackend(desc);
+        }
     }
 } gGLRenderBackendAutoRegister;
 } // namespace
