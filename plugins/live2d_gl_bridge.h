@@ -29,11 +29,18 @@ private:
 };
 } // namespace Live2DGL
 
-// 把 GL FBO（RGBA8 自下而上）读回并上传到 krkrsdl3 的普通 Layer（MainImage，
-// BGRA 自上而下；Layer 的 Update() 走引擎自身 GL/Vulkan/SW 上传路径）。
-// layerObj 必须是 Layer 对象（TJS 对象）；返回 true 表示已成功写入。
-bool Live2DCopyFBOToTjsLayer(unsigned int fbo, int srcW, int srcH, void *layerObj);
+// 把 GL FBO（RGBA8 自下而上，RGBA 通道序）读回并上传到 krkrsdl3 的普通 Layer
+// （MainImage，RGBA 自上而下；Layer 的 Update() 走引擎自身 GL/Vulkan/SW 上传路径）。
+
+// 异步后台读回接口（主线程调用）：
+// - Live2DPumpPreviousReadback：绘制上一帧前等待后台读回，并把上一帧结果写入图层/上传。
+// - Live2DReadbackAfterDraw：当前帧绘制完成后提交异步读回（失败时同步读回并立即上传）。
+// - Live2DFlushPendingReadback：销毁/重建 FBO 前等待后台任务结束并丢弃结果。
+bool Live2DPumpPreviousReadback(void *layerObj);
+bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
+void Live2DFlushPendingReadback();
 
 // KTX/PNG 纹理加载（返回当前 GL 上下文里的 GL 纹理 id；失败返回 0）。
 extern "C" unsigned int LoadKtxTexture(const unsigned char *data, std::size_t dataSize);
 extern "C" unsigned int LoadPngTexture(const unsigned char *data, std::size_t dataSize);
+

@@ -58,6 +58,7 @@ extern void KrkrGLES_SetRegisteredLayer(iTJSDispatch2 *layer);
 // the Live2D model's internal FBO.
 struct Live2DRenderTarget {
     GLuint fbo   = 0;
+    GLuint tex   = 0;
     GLsizei width  = 0;
     GLsizei height = 0;
 };
@@ -67,10 +68,10 @@ Live2DRenderTarget g_live2dRenderTarget;
 // Registered Layer from krkrgles.cpp — used to blit Live2D content
 extern iTJSDispatch2 *KrkrGLES_GetRegisteredLayer();
 
-// CopyFBOToLayer from krkrgles.cpp — auto-switches GPU/CPU path.
-// prevFbo: caller-saved FBO to restore after blit (-1 to query internally).
-extern bool CopyFBOToLayer(GLuint fbo, GLsizei srcW, GLsizei srcH,
-                           iTJSDispatch2 *layer, GLint prevFbo = -1);
+// 异步读回（live2d_gl_bridge.cpp）：主线程每帧绘制前 pump 上一帧结果，绘制后提交读回。
+extern bool Live2DPumpPreviousReadback(void *layerObj);
+extern bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
+extern void Live2DFlushPendingReadback();
 
 class CubismLive2DModel; // forward
 static std::vector<CubismLive2DModel*> g_activeModels;
@@ -492,14 +493,26 @@ public:
         return true;
     }
 
-    void ContinuousUpdate(GLint savedFBO, const GLint savedVP[4]) {
-        if (!loaded_ || !GetModel()) return;
+    void MarkScriptDriven(std::chrono::steady_clock::time_point now) {
+        lastScriptRenderTime_ = now;
+    }
+
+    bool IsScriptDrivenActive(std::chrono::steady_clock::time_point now) const {
+        if (lastScriptRenderTime_.time_since_epoch().count() == 0) return false;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   now - lastScriptRenderTime_).count() < 250;
+    }
+
+    bool ContinuousUpdate(GLint savedFBO, const GLint savedVP[4]) {
+        if (!loaded_ || !GetModel()) return false;
+        // 趁上一帧后台线程读回 8MB 像素的时间，主线程可先完成引擎合成；这里取回结果上传图层。
+        Live2DPumpPreviousReadback(KrkrGLES_GetRegisteredLayer());
 
         auto now = std::chrono::steady_clock::now();
         float dt = 0.016f;
         if (lastUpdateTime_.time_since_epoch().count() > 0) {
             dt = std::chrono::duration<float>(now - lastUpdateTime_).count();
-            if (dt < 0.002f) return;
+            if (dt < 0.002f) return false;
             if (dt > 0.1f) dt = 0.1f;
         }
         lastUpdateTime_ = now;
@@ -534,10 +547,11 @@ public:
         }
         ApplyMosaicPostEffect();
 
-        g_live2dRenderTarget = { internalFbo_, fboW_, fboH_ };
+        g_live2dRenderTarget = { internalFbo_, fboTex_, fboW_, fboH_ };
 
         glBindFramebuffer(GL_FRAMEBUFFER, savedFBO);
         glViewport(savedVP[0], savedVP[1], savedVP[2], savedVP[3]);
+        return true;
     }
 
     void BlitOverlay(GLint curFBO, const GLint vp[4]) {
@@ -545,9 +559,9 @@ public:
         BlitFBOToTarget(curFBO, vp[0], vp[1], vp[2], vp[3]);
     }
 
-    void UpdateAndDraw(GLint savedFBO, const GLint savedVP[4]) {
-        if (!loaded_ || !GetModel()) return;
-        ContinuousUpdate(savedFBO, savedVP);
+    bool UpdateAndDraw(GLint savedFBO, const GLint savedVP[4]) {
+        if (!loaded_ || !GetModel()) return false;
+        return ContinuousUpdate(savedFBO, savedVP);
     }
 
     void UpdateProjection() {
@@ -1089,6 +1103,7 @@ private:
     }
 
     void DestroyInternalFBO() {
+        Live2DFlushPendingReadback();
         if (mosaicProgram_) { glDeleteProgram(mosaicProgram_); mosaicProgram_ = 0; }
         if (mosaicSrcTex_) { glDeleteTextures(1, &mosaicSrcTex_); mosaicSrcTex_ = 0; }
         mosaicTexW_ = mosaicTexH_ = 0;
@@ -1209,11 +1224,12 @@ private:
     bool mosaicEffectEnabled_ = false;
     std::vector<uint8_t> mosaicCpuScratch_;
     std::chrono::steady_clock::time_point lastUpdateTime_;
+    std::chrono::steady_clock::time_point lastScriptRenderTime_;
 };
 
 // ---------------------------------------------------------------------------
 // Continuous animation driver — updates all active Live2D models every frame.
-// When a registered Layer is available, blits via GPU/CPU CopyFBOToLayer.
+// When a registered Layer is available, copies the FBO via the async readback worker.
 // Otherwise falls back to PostDrawHook overlay blit.
 // ---------------------------------------------------------------------------
 class Live2DContinuousCallback : public tTVPContinuousEventCallbackIntf {
@@ -1228,15 +1244,19 @@ public:
         GLint savedVP[4];
         glGetIntegerv(GL_VIEWPORT, savedVP);
 
+        const auto now = std::chrono::steady_clock::now();
         for (auto *m : g_activeModels) {
             if (m && m->IsLoaded()) {
-                m->ContinuousUpdate(savedFBO, savedVP);
                 anyActive = true;
-                if (layer && g_live2dRenderTarget.fbo) {
-                    CopyFBOToLayer(g_live2dRenderTarget.fbo,
-                                   g_live2dRenderTarget.width,
-                                   g_live2dRenderTarget.height, layer,
-                                   savedFBO);
+                // 脚本每帧通过 drawAffine -> model.render() 驱动时，连续回调不再重复渲染/拷贝。
+                if (m->IsScriptDrivenActive(now)) continue;
+                if (m->ContinuousUpdate(savedFBO, savedVP)) {
+                    if (layer && g_live2dRenderTarget.fbo) {
+                        Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
+                                                g_live2dRenderTarget.tex,
+                                                g_live2dRenderTarget.width,
+                                                g_live2dRenderTarget.height, layer);
+                    }
                 }
             }
         }
@@ -1421,16 +1441,18 @@ public:
     static tjs_error renderCb(tTJSVariant *r, tjs_int, tTJSVariant **, Live2DModel *s) {
         Live2DGL::Scope glScope;
         if (s && s->cubismModel_ && s->cubismModel_->IsLoaded()) {
+            s->cubismModel_->MarkScriptDriven(std::chrono::steady_clock::now());
             GLint savedFBO = 0;
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
             GLint savedVP[4];
             glGetIntegerv(GL_VIEWPORT, savedVP);
-            s->cubismModel_->UpdateAndDraw(savedFBO, savedVP);
+            const bool drew = s->cubismModel_->UpdateAndDraw(savedFBO, savedVP);
             iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
-            if (layer && g_live2dRenderTarget.fbo) {
-                CopyFBOToLayer(g_live2dRenderTarget.fbo,
-                               g_live2dRenderTarget.width,
-                               g_live2dRenderTarget.height, layer, savedFBO);
+            if (drew && layer && g_live2dRenderTarget.fbo) {
+                Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
+                                        g_live2dRenderTarget.tex,
+                                        g_live2dRenderTarget.width,
+                                        g_live2dRenderTarget.height, layer);
             }
         }
         if (s) s->progress_ = 1.0;

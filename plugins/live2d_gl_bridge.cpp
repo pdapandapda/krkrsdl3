@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -941,59 +943,185 @@ void Leave()
     TVPPluginRestoreEngineGLContext();
 }
 
+EGLDisplay GetEglDisplay() { return g_eglDpy; }
+EGLContext GetEglContext() { return g_eglCtx; }
+EGLConfig GetEglConfig() { return g_eglCfg; }
+
 } // namespace Live2DGL
 
 // ---------------------------------------------------------------------------
-// FBO → TJS Layer（CPU 路径：glReadPixels RGBA 自下而上 → 图层 BGRA 自上而下）
+// FBO → TJS Layer（后台线程异步读回）
+// 主线程完成 Cubism 绘制后创建 fence + glFlush，共享 EGL 上下文的后台线程
+// glClientWaitSync 后 glReadPixels 到 CPU 缓冲；下一帧绘制前主线程取回结果
+// 写入 TJS Layer 并上传。这样 8MB 读回（本机约 11ms CPU 开销）与引擎的
+// 合成/脚本逻辑并行，主线程不再被 glReadPixels 阻塞。
+// 共享上下文创建失败或后台读回出错时自动退回同步 glReadPixels。
 // ---------------------------------------------------------------------------
-bool Live2DCopyFBOToTjsLayer(unsigned int fbo, int srcW, int srcH, void *layerObj)
-{
-    if (!layerObj || srcW <= 0 || srcH <= 0) return false;
-    auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
+namespace {
 
-    tTJSNI_BaseLayer *layer = nullptr;
-    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
-                                              tTJSNC_Layer::ClassID,
-                                              (iTJSNativeInstance **)&layer)) ||
-        !layer) {
+struct ReadbackThreadState {
+    std::thread thread;
+    std::mutex mtx;
+    std::condition_variable cv;
+
+    bool initTried = false;
+    bool workerInitDone = false;
+    bool workerReady = false;
+    bool workerFailed = false;
+    bool stop = false;
+
+    // 主线程 -> 后台线程的任务
+    bool jobPending = false;
+    GLuint jobTex = 0;
+    int jobW = 0;
+    int jobH = 0;
+    GLsync jobFence = nullptr;
+
+    // 后台线程 -> 主线程
+    bool jobDone = false;
+    bool jobOk = false;
+
+    bool jobActive = false; // 已提交且主线程尚未消费
+    GLsync pendingFence = nullptr;
+    int pendingW = 0;
+    int pendingH = 0;
+
+    std::vector<uint8_t> buffer; // 后台线程写入，主线程在 jobDone 后读取
+
+    EGLContext workerCtx = EGL_NO_CONTEXT;
+};
+
+ReadbackThreadState g_rb;
+
+struct ReadbackWorkerGuard {
+    ~ReadbackWorkerGuard()
+    {
+        if (g_rb.thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(g_rb.mtx);
+                g_rb.stop = true;
+            }
+            g_rb.cv.notify_all();
+            g_rb.thread.join();
+        }
+    }
+};
+ReadbackWorkerGuard g_rbGuard;
+
+static void WorkerLoop()
+{
+    eglBindAPI(EGL_OPENGL_ES_API);
+    const bool current =
+        eglMakeCurrent(Live2DGL::GetEglDisplay(), EGL_NO_SURFACE, EGL_NO_SURFACE, g_rb.workerCtx);
+    GLuint workerFbo = 0;
+    if (current) glGenFramebuffers(1, &workerFbo);
+    {
+        std::lock_guard<std::mutex> lk(g_rb.mtx);
+        g_rb.workerReady = current && workerFbo != 0;
+        g_rb.workerFailed = !g_rb.workerReady;
+        g_rb.workerInitDone = true;
+    }
+    g_rb.cv.notify_all();
+    if (!g_rb.workerReady) {
+        spdlog::warn("Live2D readback: worker context init failed (0x{})", (unsigned)eglGetError());
+        return;
+    }
+
+    while (true) {
+        GLuint tex = 0;
+        int w = 0, h = 0;
+        GLsync fence = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(g_rb.mtx);
+            g_rb.cv.wait(lk, [] { return g_rb.stop || g_rb.jobPending; });
+            if (g_rb.stop) break;
+            tex = g_rb.jobTex;
+            w = g_rb.jobW;
+            h = g_rb.jobH;
+            fence = g_rb.jobFence;
+            g_rb.jobPending = false;
+        }
+        bool ok = tex != 0 && w > 0 && h > 0 && workerFbo != 0;
+        if (ok && fence) {
+            const GLenum st = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+            if (st == GL_TIMEOUT_EXPIRED || st == GL_WAIT_FAILED) ok = false;
+        }
+        if (ok) {
+            g_rb.buffer.resize(static_cast<size_t>(w) * h * 4);
+            glBindFramebuffer(GL_FRAMEBUFFER, workerFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D, tex, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                ok = false;
+            } else {
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_rb.buffer.data());
+                if (glGetError() != GL_NO_ERROR) ok = false;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_rb.mtx);
+            g_rb.jobOk = ok;
+            g_rb.jobDone = true;
+        }
+        g_rb.cv.notify_all();
+    }
+    if (workerFbo) glDeleteFramebuffers(1, &workerFbo);
+}
+
+// 主线程调用（需插件 GL 上下文 current）：创建共享后台 EGL 上下文并启动线程。
+static bool EnsureReadbackWorker()
+{
+    if (g_rb.initTried) return g_rb.workerReady && !g_rb.workerFailed;
+    g_rb.initTried = true;
+    if (Live2DGL::GetEglDisplay() == EGL_NO_DISPLAY ||
+        Live2DGL::GetEglContext() == EGL_NO_CONTEXT ||
+        !Live2DGL::GetEglConfig()) {
+        g_rb.workerFailed = true;
         return false;
     }
-
-    if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0) {
-        layer->SetImageSize(srcW, srcH);
+    const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    g_rb.workerCtx = eglCreateContext(Live2DGL::GetEglDisplay(), Live2DGL::GetEglConfig(),
+                                      Live2DGL::GetEglContext(), attrs);
+    if (g_rb.workerCtx == EGL_NO_CONTEXT) {
+        spdlog::warn("Live2D readback: failed to create shared EGL context (0x{}), using sync readback",
+                     (unsigned)eglGetError());
+        g_rb.workerFailed = true;
+        return false;
     }
-    const int dstW = static_cast<int>(layer->GetImageWidth());
-    const int dstH = static_cast<int>(layer->GetImageHeight());
-    if (dstW <= 0 || dstH <= 0) return false;
+    {
+        std::unique_lock<std::mutex> lk(g_rb.mtx);
+        g_rb.thread = std::thread(WorkerLoop);
+        g_rb.cv.wait(lk, [] { return g_rb.workerInitDone; });
+    }
+    if (!g_rb.workerReady) {
+        g_rb.workerFailed = true;
+        return false;
+    }
+    spdlog::info("Live2D readback: async shared-context worker started");
+    return true;
+}
 
-    const int copyW = std::min(srcW, dstW);
-    const int copyH = std::min(srcH, dstH);
-
-    std::vector<uint8_t> rgba(static_cast<size_t>(srcW) * srcH * 4);
-
-    GLint prevFbo = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
-    GLint prevPack = 4;
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPack);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels(0, 0, srcW, srcH, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPack);
-    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
-
+static bool WritePixelsToLayerBuffer(tTJSNI_BaseLayer *layer, const uint8_t *srcBottomUp,
+                                     int srcW, int srcH, int copyW, int copyH)
+{
     uint8_t *dst = static_cast<uint8_t *>(layer->GetMainImagePixelBufferForWrite());
     if (!dst) return false;
     const tjs_int pitch = layer->GetMainImagePixelBufferPitch();
-
     // 引擎图层缓冲为 RGBA 字节序（0=R,1=G,2=B,3=A），与 glReadPixels(GL_RGBA) 一致，
-    // 只需垂直翻转行序，不能再交换 R/B。
+    // 只需垂直翻转行序（GL 自下而上 → 图层自上而下）。
     for (int y = 0; y < copyH; ++y) {
-        const uint8_t *srcRow = rgba.data() + static_cast<size_t>(srcH - 1 - y) * srcW * 4;
+        const uint8_t *srcRow = srcBottomUp + static_cast<size_t>(srcH - 1 - y) * srcW * 4;
         uint8_t *dstRow = dst + static_cast<size_t>(y) * pitch;
         std::memcpy(dstRow, srcRow, static_cast<size_t>(copyW) * 4);
     }
-
     layer->SetImageModified(true);
+    return true;
+}
+
+static void UpdateLayerTexture(tTJSNI_BaseLayer *layer, int copyW, int copyH)
+{
     tTVPRect rc(0, 0, copyW, copyH);
     // 引擎使用 GL 后端时，Layer 的纹理上传走引擎自己的 GL 上下文（可能是桌面 GL/GLX）；
     // 这里临时切回引擎上下文执行 Update，再切回插件的 EGL ES 上下文供后续绘制。
@@ -1003,13 +1131,132 @@ bool Live2DCopyFBOToTjsLayer(unsigned int fbo, int srcW, int srcH, void *layerOb
     layer->Update(rc);
     if (engineIsGL)
         Live2DGL::MakeOwnContextCurrent();
+}
+
+} // namespace
+
+// 主线程：每帧绘制前调用。等待上一帧后台读回完成，并把它写入 TJS Layer。
+bool Live2DPumpPreviousReadback(void *layerObj)
+{
+    if (!g_rb.jobActive) return false;
+
+    bool ok = false;
+    GLsync fence = nullptr;
+    int w = 0, h = 0;
+    {
+        std::unique_lock<std::mutex> lk(g_rb.mtx);
+        g_rb.cv.wait(lk, [] { return g_rb.jobDone || g_rb.stop; });
+        ok = g_rb.jobOk;
+        fence = g_rb.pendingFence;
+        g_rb.pendingFence = nullptr;
+        w = g_rb.pendingW;
+        h = g_rb.pendingH;
+        g_rb.jobActive = false;
+        g_rb.jobDone = false;
+        g_rb.jobOk = false;
+        if (!ok) g_rb.workerFailed = true;
+    }
+    if (fence) glDeleteSync(fence);
+    if (!ok || !layerObj) return false;
+
+    auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
+    tTJSNI_BaseLayer *layer = nullptr;
+    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
+                                              tTJSNC_Layer::ClassID,
+                                              (iTJSNativeInstance **)&layer)) ||
+        !layer) {
+        return false;
+    }
+    if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0)
+        layer->SetImageSize(w, h);
+    const int dstW = static_cast<int>(layer->GetImageWidth());
+    const int dstH = static_cast<int>(layer->GetImageHeight());
+    if (dstW <= 0 || dstH <= 0) return false;
+    const int copyW = std::min(w, dstW);
+    const int copyH = std::min(h, dstH);
+
+    if (!WritePixelsToLayerBuffer(layer, g_rb.buffer.data(), w, h, copyW, copyH))
+        return false;
+    UpdateLayerTexture(layer, copyW, copyH);
     return true;
 }
 
-// krkrlive2d.cpp 里的外部声明签名
-bool CopyFBOToLayer(GLuint fbo, GLsizei srcW, GLsizei srcH,
-                   iTJSDispatch2 *layer, GLint prevFbo)
+// 主线程：当前帧绘制完成后调用。异步路径只创建 fence 并交给后台线程，立即返回。
+bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj)
 {
-    (void)prevFbo;
-    return Live2DCopyFBOToTjsLayer(fbo, static_cast<int>(srcW), static_cast<int>(srcH), layer);
+    if (!layerObj || w <= 0 || h <= 0) return false;
+
+    if (EnsureReadbackWorker() && !g_rb.workerFailed) {
+        if (g_rb.jobActive) {
+            // 上一帧还没消费（正常不会发生）；先取回，避免覆盖纹理。
+            Live2DPumpPreviousReadback(layerObj);
+        }
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        {
+            std::lock_guard<std::mutex> lk(g_rb.mtx);
+            g_rb.jobTex = tex;
+            g_rb.jobW = w;
+            g_rb.jobH = h;
+            g_rb.jobFence = fence;
+            g_rb.pendingFence = fence;
+            g_rb.pendingW = w;
+            g_rb.pendingH = h;
+            g_rb.jobPending = true;
+            g_rb.jobDone = false;
+            g_rb.jobActive = true;
+        }
+        g_rb.cv.notify_all();
+        return true;
+    }
+
+    // ---- 同步回退路径 ----
+    auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
+    tTJSNI_BaseLayer *layer = nullptr;
+    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
+                                              tTJSNC_Layer::ClassID,
+                                              (iTJSNativeInstance **)&layer)) ||
+        !layer) {
+        return false;
+    }
+    if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0)
+        layer->SetImageSize(w, h);
+    const int dstW = static_cast<int>(layer->GetImageWidth());
+    const int dstH = static_cast<int>(layer->GetImageHeight());
+    if (dstW <= 0 || dstH <= 0) return false;
+    const int copyW = std::min(w, dstW);
+    const int copyH = std::min(h, dstH);
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
+    GLint prevPack = 4;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPack);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glPixelStorei(GL_PACK_ALIGNMENT, prevPack);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    if (!WritePixelsToLayerBuffer(layer, rgba.data(), w, h, copyW, copyH))
+        return false;
+    UpdateLayerTexture(layer, copyW, copyH);
+    return true;
+}
+
+// 主线程：重建/销毁 FBO 或模型前调用，等待后台读回结束并丢弃结果，避免读取已删除纹理。
+void Live2DFlushPendingReadback()
+{
+    if (!g_rb.jobActive) return;
+    {
+        std::unique_lock<std::mutex> lk(g_rb.mtx);
+        g_rb.cv.wait(lk, [] { return g_rb.jobDone || g_rb.stop; });
+        g_rb.jobActive = false;
+        g_rb.jobDone = false;
+        g_rb.jobOk = false;
+    }
+    if (g_rb.pendingFence) {
+        if (eglGetCurrentContext() == Live2DGL::GetEglContext())
+            glDeleteSync(g_rb.pendingFence);
+        g_rb.pendingFence = nullptr;
+    }
 }
