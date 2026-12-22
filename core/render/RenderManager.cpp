@@ -647,6 +647,12 @@ static void TVPFreeBitmapBits(void* ptr)
 
 static std::vector<iTVPTexture2D*> _toDeleteTextures;
 
+uint64_t iTVPTexture2D::AllocateInstanceId()
+{
+    static std::atomic<uint64_t> nextId{1};
+    return nextId.fetch_add(1, std::memory_order_relaxed);
+}
+
 void iTVPTexture2D::RecycleProcess()
 {
     for (iTVPTexture2D* tex : _toDeleteTextures)
@@ -697,6 +703,7 @@ public:
         BmpData = (tjs_uint8*)pixel;
         Width = rc.get_width();
         Height = rc.get_height();
+        TouchContent();
     }
     virtual bool IsStatic() override { return true; }
     virtual bool IsOpaque() override { return false; }
@@ -995,6 +1002,7 @@ public:
             }
         }
         Bitmap->IsOpaque = false;
+        TouchContent();
     }
 
     virtual uint32_t GetPoint(int x, int y)
@@ -1012,12 +1020,14 @@ public:
         else
             *((tjs_uint8*)Bitmap->GetScanLine(y) + x) = (tjs_uint8)clr; // 8bpp
         Bitmap->IsOpaque = false;
+        TouchContent();
     }
     virtual bool IsStatic() { return false; }
     virtual bool IsOpaque() { return Bitmap->IsOpaque; }
     virtual void* GetScanLineForWrite(tjs_uint l)
     {
         Bitmap->IsOpaque = false;
+        TouchContent();
         return (void*)GetScanLineForRead(l);
     }
 };

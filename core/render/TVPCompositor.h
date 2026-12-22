@@ -182,6 +182,12 @@ public:
         BM_COPYCOLOR = 0x108,
         BM_COPYOPAQUE = 0x109,
         BM_COPYMASK = 0x10A,
+        // 预乘 alpha 离屏目标（图层组合成）专用：片元输出预乘颜色，
+        // 固定混合 ONE / ONE_MINUS_SRC_ALPHA（正确累积目标 alpha）
+        BM_PREMUL_ALPHA = 0x10B,  // 直通 alpha 源 -> 预乘目标
+        BM_PREMUL_OPAQUE = 0x10C, // 不透明源（忽略源 alpha）-> 预乘目标，按 opacity 淡入
+        BM_PREMUL_OVER = 0x10D,   // 已预乘的组纹理 -> 父目标，按 opacity 叠加
+        BM_PREMUL_FILL = 0x10E,   // 纯色写入预乘目标（uniformColor 已预乘）
     };
     static bool IsRMBlend(int mode) { return mode >= BM_COPY; }
 

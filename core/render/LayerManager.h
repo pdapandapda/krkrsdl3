@@ -17,6 +17,7 @@
 
 /*[*/
 class tTJSNI_BaseLayer;
+class tTVPGPULayerCompositor;
 //---------------------------------------------------------------------------
 // abstract class of Layer Manager
 //---------------------------------------------------------------------------
@@ -512,6 +513,8 @@ public:
     void AddUpdateRegion(const tTVPRect& rect);
     void PrimaryUpdateByWindow(const tTVPRect& rect);
     virtual void UpdateToDrawDevice() override;
+    // GPU 图层合成：成功则整帧已渲染到 comp 的后端目标（不再 CPU 合成）
+    bool UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp, int width, int height);
     void NotifyUpdateRegionFixed();
 
 public:

@@ -155,11 +155,13 @@ extern iTJSDispatch2* TVPGetObjectFrom_NI_BaseLayer(tTJSNI_BaseLayer* layer);
 class tTJSNI_BaseWindow;
 class tTVPBaseBitmap;
 class tTVPLayerManager;
+class tTVPGPULayerCompositor;
 class tTJSNI_BaseLayer : public tTJSNativeInstance,
                          public tTVPDrawable,
                          public tTVPCompactEventCallbackIntf
 {
     friend class tTVPLayerManager;
+    friend class tTVPGPULayerCompositor;
     friend iTJSDispatch2* TVPGetObjectFrom_NI_BaseLayer(tTJSNI_BaseLayer* layer);
 
 protected:

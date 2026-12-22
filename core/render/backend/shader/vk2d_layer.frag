@@ -31,6 +31,21 @@ void main()
         c.rgb = 1.0 - (1.0 - c.rgb) * pc.opa * (255.0 / 256.0);
     } else if (pc.method == 9) {
         c.a = 1.0;
+    } else if (pc.method == 11) {
+        float f = (pc.opa >= 0.999999) ? 1.0 : pc.opa * (255.0 / 256.0);
+        float a = c.a * f;
+        c.rgb *= a;
+        c.a = a;
+    } else if (pc.method == 12) {
+        float f = (pc.opa >= 0.999999) ? 1.0 : pc.opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a = f;
+    } else if (pc.method == 13) {
+        float f = (pc.opa >= 0.999999) ? 1.0 : pc.opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a *= f;
+    } else if (pc.method == 14) {
+        c = pc.uniformColor;
     }
     FragColor = c;
 }

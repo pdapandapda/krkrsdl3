@@ -2,6 +2,7 @@
 
 #include "ComplexRect.h"
 #include <unordered_map>
+#include <atomic>
 #include <stdint.h>
 #include <string>
 
@@ -30,9 +31,19 @@ protected:
     tjs_int Width;  // actual width
     tjs_int Height; // actual height
     // int Flags, TexWidth, TexHeight, ActualWidth, ActualHeight;
-    iTVPTexture2D(tjs_int w, tjs_int h) : Width(w), Height(h), RefCount(1) {}
+    iTVPTexture2D(tjs_int w, tjs_int h)
+      : RefCount(1), Width(w), Height(h), InstanceId(AllocateInstanceId()) {}
 
 public:
+    // 纹理对象唯一实例号 + 内容版本：GPU 图层合成据此判断缓存贴图是否需重传
+    // （指针可能因释放复用而相同，InstanceId 单调递增可区分；所有写入入口
+    // 通过 TouchContent 递增内容版本）。
+    static uint64_t AllocateInstanceId();
+    const uint64_t InstanceId;
+    std::atomic<uint64_t> ContentVersion{1};
+    uint64_t GetInstanceId() const { return InstanceId; }
+    uint64_t GetContentVersion() const { return ContentVersion.load(std::memory_order_relaxed); }
+    void TouchContent() { ContentVersion.fetch_add(1, std::memory_order_relaxed); }
     virtual ~iTVPTexture2D(){};
     void AddRef() { ++RefCount; }
     virtual void Release();

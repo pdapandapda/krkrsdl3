@@ -37,6 +37,9 @@ private:
 // - Live2DReadbackAfterDraw：当前帧绘制完成后提交异步读回（失败时同步读回并立即上传）。
 // - Live2DFlushPendingReadback：销毁/重建 FBO 前等待后台任务结束并丢弃结果。
 bool Live2DPumpPreviousReadback(void *layerObj);
+// 非阻塞版：0=无任务，1=后台读回仍在进行（调用方应跳过本帧渲染/提交），
+// 2=已取回并写入图层，3=读回失败（已消费任务）。
+int Live2DTryPumpPreviousReadback(void *layerObj);
 bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
 void Live2DFlushPendingReadback();
 

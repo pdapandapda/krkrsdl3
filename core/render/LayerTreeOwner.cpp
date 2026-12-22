@@ -171,12 +171,10 @@ void tTVPLayerTreeOwner::NotifyLayerResize(class iTVPLayerManager* manager)
 }
 void tTVPLayerTreeOwner::NotifyLayerImageChange(class iTVPLayerManager* manager)
 {
-    // change layer image
-    for (std::vector<iTVPLayerManager*>::iterator i = Managers.begin(); i != Managers.end(); i++)
-    {
-        (*i)->UpdateToDrawDevice();
-    }
-
+    // change layer image：仅通知宿主当前图层已变化（由窗口刷新事件驱动
+    // DrawDevice::Update 统一合成），不要在此同步调用每个管理器的
+    // UpdateToDrawDevice —— 那会在每次 Layer::Update 时整棵图层树重复合成一遍
+    // （Live2D 每帧更新图层时造成 15~20ms 的额外 CPU 合成，GPU 合成路径也被绕过）。
     iTVPLayerManager* primary_manager = GetLayerManagerAt(PrimaryLayerManagerIndex);
     if (primary_manager == manager)
         OnChangeLayerImage();

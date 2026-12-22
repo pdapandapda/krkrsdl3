@@ -457,9 +457,10 @@ private:
 
     // Layer 合成管线（惰性创建；与网格共用 render pass/命令缓冲/顶点缓冲）
     VkPipelineLayout layerPipelineLayout_ = VK_NULL_HANDLE;
-    VkPipeline layerPipelines_[9] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                     VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                     VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipeline layerPipelines_[10] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                      VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                      VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                      VK_NULL_HANDLE};
     bool layerReady_ = false;
 
     //---------------------------------------------------------------------------
@@ -2410,8 +2411,8 @@ bool VulkanRenderBackend::EnsureLayerPipelines()
     //   6 MUL_HDA：color=DST_COLOR/ZERO，alpha=ONE/ZERO
     //   8 COPYCOLOR：color=ONE/ZERO，alpha=ZERO/ONE
     //   10 COPYMASK：color=ZERO/ONE，alpha=ONE/ZERO
-    VkPipelineColorBlendAttachmentState blendAttachments[9]{};
-    for (int i = 0; i < 9; i++)
+    VkPipelineColorBlendAttachmentState blendAttachments[10]{};
+    for (int i = 0; i < 10; i++)
     {
         blendAttachments[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -2467,8 +2468,16 @@ bool VulkanRenderBackend::EnsureLayerPipelines()
     blendAttachments[8].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     blendAttachments[8].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
     blendAttachments[8].alphaBlendOp = VK_BLEND_OP_ADD;
+    // 9: 预乘 alpha source-over（离屏图层组目标 / 预乘模式）
+    blendAttachments[9].blendEnable = VK_TRUE;
+    blendAttachments[9].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachments[9].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blendAttachments[9].colorBlendOp = VK_BLEND_OP_ADD;
+    blendAttachments[9].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blendAttachments[9].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blendAttachments[9].alphaBlendOp = VK_BLEND_OP_ADD;
 
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 10; i++)
     {
         VkPipelineColorBlendStateCreateInfo colorBlend{};
         colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -3613,6 +3622,12 @@ void VulkanRenderBackend::DrawRect(void* handle,
         case iTVPRenderBackend::BM_COPYMASK:
             pipelineIndex = 8;
             break;
+        case iTVPRenderBackend::BM_PREMUL_ALPHA:
+        case iTVPRenderBackend::BM_PREMUL_OPAQUE:
+        case iTVPRenderBackend::BM_PREMUL_OVER:
+        case iTVPRenderBackend::BM_PREMUL_FILL:
+            pipelineIndex = 9;
+            break;
         default: // BM_COPY / BM_FILL / BM_COPYOPAQUE
             pipelineIndex = 0;
             break;
@@ -4054,7 +4069,7 @@ void VulkanRenderBackend::Shutdown()
             vkDestroyPipelineLayout(device_, meshPipelineLayout_, nullptr);
         meshPipelineLayout_ = VK_NULL_HANDLE;
         // Layer 合成管线
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < 10; i++)
         {
             if (layerPipelines_[i])
                 vkDestroyPipeline(device_, layerPipelines_[i], nullptr);

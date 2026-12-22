@@ -70,6 +70,7 @@ extern iTJSDispatch2 *KrkrGLES_GetRegisteredLayer();
 
 // 异步读回（live2d_gl_bridge.cpp）：主线程每帧绘制前 pump 上一帧结果，绘制后提交读回。
 extern bool Live2DPumpPreviousReadback(void *layerObj);
+extern int Live2DTryPumpPreviousReadback(void *layerObj);
 extern bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
 extern void Live2DFlushPendingReadback();
 
@@ -505,8 +506,11 @@ public:
 
     bool ContinuousUpdate(GLint savedFBO, const GLint savedVP[4]) {
         if (!loaded_ || !GetModel()) return false;
-        // 趁上一帧后台线程读回 8MB 像素的时间，主线程可先完成引擎合成；这里取回结果上传图层。
-        Live2DPumpPreviousReadback(KrkrGLES_GetRegisteredLayer());
+        // 非阻塞取回上一帧读回：后台仍在读回时直接跳过本帧渲染/新任务，
+        // 主线程不再等待 8MB glReadPixels（此前约 15ms 阻塞主导帧间隔）。
+        const int pump = Live2DTryPumpPreviousReadback(KrkrGLES_GetRegisteredLayer());
+        if (pump == 1)
+            return false;
 
         auto now = std::chrono::steady_clock::now();
         float dt = 0.016f;

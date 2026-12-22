@@ -228,6 +228,21 @@ void main()
         c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
     } else if (method == 9) {
         c.a = 1.0;
+    } else if (method == 11) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        float a = c.a * f;
+        c.rgb *= a;
+        c.a = a;
+    } else if (method == 12) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a = f;
+    } else if (method == 13) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a *= f;
+    } else if (method == 14) {
+        c = uniformColor;
     }
     FragColor = c;
 }
@@ -254,6 +269,21 @@ void main()
         c.rgb = 1.0 - (1.0 - c.rgb) * opa * (255.0 / 256.0);
     } else if (method == 9) {
         c.a = 1.0;
+    } else if (method == 11) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        float a = c.a * f;
+        c.rgb *= a;
+        c.a = a;
+    } else if (method == 12) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a = f;
+    } else if (method == 13) {
+        float f = (opa >= 0.999999) ? 1.0 : opa * (255.0 / 256.0);
+        c.rgb *= f;
+        c.a *= f;
+    } else if (method == 14) {
+        c = uniformColor;
     }
     gl_FragColor = c;
 }
@@ -1288,6 +1318,15 @@ void GLRenderBackend::applyRMBlend(int method, float opacity, const float* unifo
             // dest = (dest & RGB) | (src & A)
             glEnable(GL_BLEND);
             glBlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ZERO);
+            glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+            break;
+        case iTVPRenderBackend::BM_PREMUL_ALPHA:
+        case iTVPRenderBackend::BM_PREMUL_OPAQUE:
+        case iTVPRenderBackend::BM_PREMUL_OVER:
+        case iTVPRenderBackend::BM_PREMUL_FILL:
+            // 片元已输出预乘颜色/alpha：标准 source-over 预乘混合
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
             break;
         default:

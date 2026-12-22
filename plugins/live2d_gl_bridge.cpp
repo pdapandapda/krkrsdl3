@@ -1135,17 +1135,19 @@ static void UpdateLayerTexture(tTJSNI_BaseLayer *layer, int copyW, int copyH)
 
 } // namespace
 
-// 主线程：每帧绘制前调用。等待上一帧后台读回完成，并把它写入 TJS Layer。
-bool Live2DPumpPreviousReadback(void *layerObj)
+// 主线程：非阻塞尝试取回上一帧后台读回结果并写入 TJS Layer。
+// 返回 0=无任务，1=仍在读回（忙），2=成功写入图层，3=读回失败/无图层。
+int Live2DTryPumpPreviousReadback(void *layerObj)
 {
-    if (!g_rb.jobActive) return false;
+    if (!g_rb.jobActive) return 0;
 
     bool ok = false;
     GLsync fence = nullptr;
     int w = 0, h = 0;
     {
-        std::unique_lock<std::mutex> lk(g_rb.mtx);
-        g_rb.cv.wait(lk, [] { return g_rb.jobDone || g_rb.stop; });
+        std::lock_guard<std::mutex> lk(g_rb.mtx);
+        if (!g_rb.jobDone && !g_rb.stop)
+            return 1; // 后台读回仍未完成：调用方跳过本帧模型渲染，避免覆盖待读回纹理
         ok = g_rb.jobOk;
         fence = g_rb.pendingFence;
         g_rb.pendingFence = nullptr;
@@ -1157,7 +1159,8 @@ bool Live2DPumpPreviousReadback(void *layerObj)
         if (!ok) g_rb.workerFailed = true;
     }
     if (fence) glDeleteSync(fence);
-    if (!ok || !layerObj) return false;
+    if (!ok) return 3;
+    if (!layerObj) return 2;
 
     auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
     tTJSNI_BaseLayer *layer = nullptr;
@@ -1165,20 +1168,31 @@ bool Live2DPumpPreviousReadback(void *layerObj)
                                               tTJSNC_Layer::ClassID,
                                               (iTJSNativeInstance **)&layer)) ||
         !layer) {
-        return false;
+        return 3;
     }
     if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0)
         layer->SetImageSize(w, h);
     const int dstW = static_cast<int>(layer->GetImageWidth());
     const int dstH = static_cast<int>(layer->GetImageHeight());
-    if (dstW <= 0 || dstH <= 0) return false;
+    if (dstW <= 0 || dstH <= 0) return 3;
     const int copyW = std::min(w, dstW);
     const int copyH = std::min(h, dstH);
 
     if (!WritePixelsToLayerBuffer(layer, g_rb.buffer.data(), w, h, copyW, copyH))
-        return false;
+        return 3;
     UpdateLayerTexture(layer, copyW, copyH);
-    return true;
+    return 2;
+}
+
+// 主线程（阻塞版，供需要强制消费任务的安全路径调用）
+bool Live2DPumpPreviousReadback(void *layerObj)
+{
+    if (!g_rb.jobActive) return false;
+    {
+        std::unique_lock<std::mutex> lk(g_rb.mtx);
+        g_rb.cv.wait(lk, [] { return g_rb.jobDone || g_rb.stop; });
+    }
+    return Live2DTryPumpPreviousReadback(layerObj) == 2;
 }
 
 // 主线程：当前帧绘制完成后调用。异步路径只创建 fence 并交给后台线程，立即返回。

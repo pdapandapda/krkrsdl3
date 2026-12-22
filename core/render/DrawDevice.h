@@ -17,6 +17,7 @@
 
 class TVPWindow;
 class tTJSNI_BaseLayer;
+class tTVPGPULayerCompositor;
 
 /*[*/
 //---------------------------------------------------------------------------
@@ -458,6 +459,11 @@ class tTVPBasicDrawDevice : public iTVPDrawDevice
     // 呈现转化用：iTVPTexture2D（软渲染 DrawBuffer）→ compositor 一般贴图
     void* ScratchTexture = nullptr;
     tjs_int ScratchW = 0, ScratchH = 0;
+
+    // GPU 图层合成器：硬件后端下把整棵 Layer 树合成到离屏目标并零拷贝呈现；
+    // 不支持的场景返回失败并回退 CPU CompleteForWindow 路径。
+    tTVPGPULayerCompositor* GpuCompositor = nullptr;
+    bool LastFrameWasGPU = false;
 
 public:
     tTVPBasicDrawDevice(); //!< コンストラクタ

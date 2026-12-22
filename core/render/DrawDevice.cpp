@@ -16,6 +16,7 @@
 #include "LayerManager.h"
 #include "TVPWindow.h"
 #include "TVPCompositor.h"
+#include "GPULayerCompositor.h"
 #include "TVPDebug.h"
 #include "TVPSystem.h"
 #include "TVPSettings.h"
@@ -59,6 +60,12 @@ tTVPBasicDrawDevice::tTVPBasicDrawDevice()
 //---------------------------------------------------------------------------
 tTVPBasicDrawDevice::~tTVPBasicDrawDevice()
 {
+    if (GpuCompositor)
+    {
+        GpuCompositor->Release();
+        delete GpuCompositor;
+        GpuCompositor = nullptr;
+    }
     // すべての managers を開放する
     // TODO: プライマリレイヤ無効化、あるいはウィンドウ破棄時の終了処理が正しいか？
     // managers は 開放される際、自身の登録解除を行うために
@@ -79,6 +86,13 @@ void tTVPBasicDrawDevice::Destruct()
     // 解除窗口对呈现贴图的借用，并释放呈现转化用的 scratch 贴图
     if (Window)
         Window->ReleaseBorrowedTexture();
+    if (GpuCompositor)
+    {
+        GpuCompositor->Release();
+        delete GpuCompositor;
+        GpuCompositor = nullptr;
+    }
+    LastFrameWasGPU = false;
     krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
     if (backend && ScratchTexture)
         backend->DestroyTexture(ScratchTexture);
@@ -525,11 +539,33 @@ void tTVPBasicDrawDevice::RequestInvalidation(const tTVPRect& rect)
 //---------------------------------------------------------------------------
 void tTVPBasicDrawDevice::Update()
 {
-    // すべての layer manager の UpdateToDrawDevice を呼ぶ
-    if (Manager)
+    if (!Manager)
+        return;
+
+    // 硬件后端优先走 GPU 图层合成（静态图层贴图缓存，逐帧 GPU 混合）
+    krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
+    if (backend && backend->IsHardware())
     {
-        Manager->UpdateToDrawDevice();
+        tjs_int w = 0, h = 0;
+        if (Manager->GetPrimaryLayerSize(w, h) && w > 0 && h > 0)
+        {
+            if (!GpuCompositor)
+                GpuCompositor = new tTVPGPULayerCompositor();
+            tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager);
+            if (lm)
+            {
+                krkrsdl3::tTVPCompositorLock lk;
+                if (lm->UpdateToDrawDeviceGPU(GpuCompositor, (int)w, (int)h))
+                {
+                    LastFrameWasGPU = true;
+                    return;
+                }
+            }
+        }
     }
+    LastFrameWasGPU = false;
+    // すべての layer manager の UpdateToDrawDevice を呼ぶ
+    Manager->UpdateToDrawDevice();
 }
 //---------------------------------------------------------------------------
 
@@ -539,7 +575,21 @@ void tTVPBasicDrawDevice::Show()
     // 与独立呈现线程串行化：本函数会把 DrawBuffer 上传成 compositor 贴图，
     // 而呈现线程同时在读同一批贴图。
     krkrsdl3::tTVPCompositorLock lk;
-    if (!Window || !Manager)
+    if (!Window)
+        return;
+
+    // GPU 图层合成帧：直接零拷贝呈现离屏目标贴图
+    if (LastFrameWasGPU && GpuCompositor && GpuCompositor->HasFrame())
+    {
+        void* presentTex = GpuCompositor->GetPresentTexture();
+        if (presentTex)
+        {
+            Window->PresentTexture(presentTex, GpuCompositor->GetWidth(),
+                                   GpuCompositor->GetHeight());
+            return;
+        }
+    }
+    if (!Manager)
         return;
     iTVPBaseBitmap* buf = Manager->GetDrawBuffer();
     if (!buf)

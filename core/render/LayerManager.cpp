@@ -21,6 +21,7 @@
 #include "LayerTreeOwner.h"
 
 #include "tjsNativeLayer.h"
+#include "GPULayerCompositor.h"
 
 //---------------------------------------------------------------------------
 // tTVPLayerManager
@@ -1197,6 +1198,41 @@ void tTVPLayerManager::UpdateToDrawDevice()
     if (!Primary)
         return;
     Primary->CompleteForWindow(this);
+}
+//---------------------------------------------------------------------------
+bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
+                                             int width,
+                                             int height)
+{
+    if (!Primary || !comp)
+        return false;
+
+    // 任意节点有活动转场：交给 CPU 完整路径（转场进度/临时图语义复杂）
+    bool hasTransition = false;
+    auto scan = [&](auto&& self, tTJSNI_BaseLayer* l) -> void {
+        if (!l || hasTransition)
+            return;
+        if (l->InTransition || l->DivisibleTransHandler || l->GiveUpdateTransHandler)
+        {
+            hasTransition = true;
+            return;
+        }
+        for (tjs_int i = 0; i < l->Children.GetCount(); ++i)
+            self(self, l->Children[i]);
+    };
+    scan(scan, Primary);
+    if (hasTransition)
+        return false;
+
+    Primary->BeforeCompletion();
+    const bool ok = comp->Render(Primary, width, height);
+    if (ok)
+    {
+        // GPU 全帧重绘，不再依赖脏矩形累积
+        UpdateRegion.Clear();
+    }
+    Primary->AfterCompletion();
+    return ok;
 }
 //---------------------------------------------------------------------------
 void tTVPLayerManager::NotifyUpdateRegionFixed()
