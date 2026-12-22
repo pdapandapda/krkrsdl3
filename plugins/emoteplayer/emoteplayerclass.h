@@ -289,6 +289,16 @@ private:
     void* _maskTarget = nullptr;
     bool withD3DAdaptor = false;
     bool withoutAdaptor = false;
+
+    // 外部 GPU 内容源：把 target 纹理直接交给图层 GPU 合成器（免回读）；
+    // CPU 合成回退时通过 gpuMaterialize 回调把 target 像素同步写回图层
+    tTVPLayerGPUSource gpuSource;
+    void* gpuTargetHandle = nullptr;
+    krkrsdl3::iTVPRenderBackend* gpuTargetRenderer = nullptr;
+    tjs_int gpuTargetW = 0;
+    tjs_int gpuTargetH = 0;
+    static void gpuMaterializeCb(void* opaque, tTJSNI_BaseLayer* layer);
+    void materializeToLayer(tTJSNI_BaseLayer* layer);
     // transform
     void updateTransMat();
     void prepareFrame();

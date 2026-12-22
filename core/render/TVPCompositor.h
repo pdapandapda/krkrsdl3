@@ -64,6 +64,20 @@ public:
 };
 
 //---------------------------------------------------------------------------
+// 外部共享 GPU 纹理描述（跨 GPU API 零回读共享，目前用于 Vulkan -> GL 导入）
+struct TVPExternalTextureDesc
+{
+    void* texture = nullptr; // 后端纹理句柄（可传给 DrawRect/DrawMesh，DestroyTexture 释放）
+    int fd = -1;             // dma-buf 文件描述符（调用方导入完成后负责 close）
+    uint32_t fourcc = 0;     // DRM fourcc（EGL_LINUX_DRM_FOURCC_EXT）
+    uint64_t modifier = 0;   // DRM format modifier
+    uint32_t stride = 0;     // 行距（字节）
+    uint32_t offset = 0;     // 平面偏移（字节）
+    int width = 0;
+    int height = 0;
+};
+
+//---------------------------------------------------------------------------
 class iTVPRenderBackend
 {
 public:
@@ -150,6 +164,25 @@ public:
         (void)y;
         UpdateTexture(texture, pixels, width, height, pitch);
     }
+    // 创建可导出为 dma-buf 的 GPU 纹理（用于与外部 GL/EGL 上下文零回读共享）。
+    // 仅 Vulkan（支持 VK_EXT_external_memory_dma_buf 时）实现；其余后端返回
+    // texture=nullptr，调用方应走原有 CPU 回读路径。
+    virtual TVPExternalTextureDesc CreateExternalTexture(int width, int height)
+    {
+        (void)width;
+        (void)height;
+        return TVPExternalTextureDesc();
+    }
+    // 外部 API 即将写入共享纹理前调用：确保此前对共享纹理的 GPU 读取已完成。
+    virtual void WaitExternalTextureIdle() {}
+    // 外部 API 写入共享纹理后提交同步 fd（Linux sync_file）；后端应在后续采样
+    // 该纹理的队列提交前等待。返回 true 表示后端已接管 fd（调用方不再关闭）。
+    virtual bool QueueExternalTextureSyncFd(int fd)
+    {
+        (void)fd;
+        return false;
+    }
+
     // 读取贴图像素（SW=CPU 缓冲零拷贝；GPU 后端回读后返回同一格式）。
     // 约定：RGBA 字节序、自上而下行序，返回值在下次上传/回读前有效；nullptr 表示不支持。
     // 测试宿主截屏即经此取帧（见 tests/autotest.md）。

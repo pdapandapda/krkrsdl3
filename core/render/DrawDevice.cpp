@@ -564,6 +564,9 @@ void tTVPBasicDrawDevice::Update()
         }
     }
     LastFrameWasGPU = false;
+    // 外部 GPU 内容图层（Live2D/E-mote）在 CPU 合成前同步回读物化
+    if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
+        lm->MaterializeExternalGPULayers();
     // すべての layer manager の UpdateToDrawDevice を呼ぶ
     Manager->UpdateToDrawDevice();
 }

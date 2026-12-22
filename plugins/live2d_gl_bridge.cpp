@@ -4,9 +4,12 @@
 #include "live2d_log.h"
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 
 #include <png.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +17,6 @@
 #include <mutex>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -950,6 +952,118 @@ EGLConfig GetEglConfig() { return g_eglCfg; }
 } // namespace Live2DGL
 
 // ---------------------------------------------------------------------------
+// 外部 FBO 纹理（Vulkan 后端导出 dma-buf，本插件 EGL/GLES 导入为纹理）
+// ---------------------------------------------------------------------------
+namespace {
+GLuint g_extFBOGLTex = 0;
+EGLImage g_extFBOEGLImage = EGL_NO_IMAGE_KHR;
+void* g_extFBOBackendTex = nullptr;
+int g_extFBOWidth = 0, g_extFBOHeight = 0;
+GLuint g_live2dLastFBO = 0;
+int g_live2dLastW = 0, g_live2dLastH = 0;
+tTVPLayerGPUSource g_live2dLayerSource;
+} // namespace
+
+unsigned int Live2DCreateExternalFBOTexture(int width, int height)
+{
+    Live2DDestroyExternalFBOTexture();
+    if (width <= 0 || height <= 0)
+        return 0;
+    krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
+    if (!backend)
+        return 0;
+    krkrsdl3::TVPExternalTextureDesc desc;
+    {
+        krkrsdl3::tTVPCompositorLock lock;
+        desc = backend->CreateExternalTexture(width, height);
+    }
+    if (!desc.texture)
+    {
+        if (desc.fd >= 0)
+            close(desc.fd);
+        return 0;
+    }
+    auto releaseBackend = [&]() {
+        if (desc.texture)
+        {
+            krkrsdl3::tTVPCompositorLock lock;
+            backend->DestroyTexture(desc.texture);
+            desc.texture = nullptr;
+        }
+    };
+    EGLDisplay dpy = Live2DGL::GetEglDisplay();
+    EGLAttrib attrs[32];
+    int n = 0;
+    attrs[n++] = EGL_WIDTH;
+    attrs[n++] = width;
+    attrs[n++] = EGL_HEIGHT;
+    attrs[n++] = height;
+    attrs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+    attrs[n++] = (EGLAttrib)desc.fourcc;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+    attrs[n++] = desc.fd;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+    attrs[n++] = (EGLAttrib)desc.offset;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+    attrs[n++] = (EGLAttrib)desc.stride;
+    attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+    attrs[n++] = (EGLAttrib)(uint32_t)(desc.modifier & 0xffffffffu);
+    attrs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+    attrs[n++] = (EGLAttrib)(uint32_t)(desc.modifier >> 32);
+    attrs[n++] = EGL_NONE;
+    if (dpy == EGL_NO_DISPLAY)
+    {
+        close(desc.fd);
+        releaseBackend();
+        return 0;
+    }
+    EGLImage img = eglCreateImage(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+    close(desc.fd);
+    if (img == EGL_NO_IMAGE_KHR)
+    {
+        releaseBackend();
+        return 0;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (!tex)
+    {
+        eglDestroyImage(dpy, img);
+        releaseBackend();
+        return 0;
+    }
+    static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pTargetTex =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (!pTargetTex)
+    {
+        glDeleteTextures(1, &tex);
+        eglDestroyImage(dpy, img);
+        releaseBackend();
+        return 0;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    pTargetTex(GL_TEXTURE_2D, (GLeglImageOES)img);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (glGetError() != GL_NO_ERROR)
+    {
+        glDeleteTextures(1, &tex);
+        eglDestroyImage(dpy, img);
+        releaseBackend();
+        return 0;
+    }
+    g_extFBOGLTex = tex;
+    g_extFBOEGLImage = img;
+    g_extFBOBackendTex = desc.texture;
+    g_extFBOWidth = width;
+    g_extFBOHeight = height;
+    return tex;
+}
+
+// ---------------------------------------------------------------------------
 // FBO → TJS Layer（后台线程异步读回）
 // 主线程完成 Cubism 绘制后创建 fence + glFlush，共享 EGL 上下文的后台线程
 // glClientWaitSync 后 glReadPixels 到 CPU 缓冲；下一帧绘制前主线程取回结果
@@ -1133,7 +1247,146 @@ static void UpdateLayerTexture(tTJSNI_BaseLayer *layer, int copyW, int copyH)
         Live2DGL::MakeOwnContextCurrent();
 }
 
+static void Live2DMaterializeCb(void* opaque, tTJSNI_BaseLayer* layer)
+{
+    (void)opaque;
+    if (!layer || !g_live2dLastFBO || g_live2dLastW <= 0 || g_live2dLastH <= 0)
+        return;
+    Live2DGL::Scope scope;
+    if (!scope.ok())
+        return;
+    std::vector<uint8_t> rgba((size_t)g_live2dLastW * (size_t)g_live2dLastH * 4);
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_live2dLastFBO);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, g_live2dLastW, g_live2dLastH, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, prevFbo);
+    if (!WritePixelsToLayerBuffer(layer, rgba.data(), g_live2dLastW, g_live2dLastH,
+                                  g_live2dLastW, g_live2dLastH))
+        return;
+    tTVPRect rc(0, 0, g_live2dLastW, g_live2dLastH);
+    layer->Update(rc);
+}
+
+static bool Live2DTryPresentGPU(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj)
+{
+    if (!layerObj || !g_extFBOBackendTex || g_extFBOGLTex != tex || g_extFBOWidth != w ||
+        g_extFBOHeight != h)
+        return false;
+    auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
+    tTJSNI_BaseLayer *layer = nullptr;
+    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
+                                              (iTJSNativeInstance **)&layer)) || !layer)
+        return false;
+    tjs_int lw = (tjs_int)layer->GetImageWidth();
+    tjs_int lh = (tjs_int)layer->GetImageHeight();
+    if (lw == 0 || lh == 0)
+    {
+        layer->SetImageSize(w, h);
+        lw = w;
+        lh = h;
+    }
+    if (lw != w || lh != h)
+        return false;
+    bool syncQueued = false;
+    {
+        PFNEGLCREATESYNCKHRPROC pCreateSync =
+            (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+        PFNEGLDUPNATIVEFENCEFDANDROIDPROC pDupFd =
+            (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+        PFNEGLDESTROYSYNCKHRPROC pDestroySync =
+            (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+        if (pCreateSync && pDupFd && pDestroySync)
+        {
+            EGLDisplay dpy = Live2DGL::GetEglDisplay();
+            EGLSyncKHR sync = pCreateSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+            if (sync != EGL_NO_SYNC_KHR)
+            {
+                int fenceFd = pDupFd(dpy, sync);
+                pDestroySync(dpy, sync);
+                if (fenceFd >= 0)
+                {
+                    krkrsdl3::iTVPRenderBackend* be = krkrsdl3::TVPGetRenderBackend();
+                    if (be)
+                    {
+                        krkrsdl3::tTVPCompositorLock lock;
+                        syncQueued = be->QueueExternalTextureSyncFd(fenceFd);
+                    }
+                    if (!syncQueued)
+                        close(fenceFd);
+                }
+            }
+        }
+    }
+    if (!syncQueued)
+        glFinish();
+    g_live2dLastFBO = fbo;
+    g_live2dLastW = w;
+    g_live2dLastH = h;
+    // KAG 的 GLES 仿射层通常把 Live2D 写入隐藏的工作图层，再由其可见父层
+    // 合成到屏幕；若父层尺寸与帧缓冲一致，直接让父层采样外部 GPU 纹理。
+    tTJSNI_BaseLayer* bindLayer = layer->FindVisibleAliasLayer();
+    if (!bindLayer)
+        bindLayer = layer;
+    g_live2dLayerSource.SetMaterialize(&Live2DMaterializeCb, nullptr);
+    g_live2dLayerSource.Attach(bindLayer);
+    g_live2dLayerSource.SetFlipY(true);
+    g_live2dLayerSource.SetTexture(g_extFBOBackendTex, w, h);
+    // 保持与原回读路径一致的图层刷新通知：不写 CPU 像素，但仍需触发
+    // 图层的脏区域/重绘通知，驱动场景的 onPaint/drawAffine 与窗口刷新
+    layer->SetImageModified(true);
+    tTVPRect rc(0, 0, w, h);
+    layer->Update(rc);
+    return true;
+}
+
 } // namespace
+
+void Live2DDestroyExternalFBOTexture()
+{
+    if (g_live2dLayerSource.GetLayer())
+        g_live2dLayerSource.Materialize(g_live2dLayerSource.GetLayer());
+    g_live2dLayerSource.Detach();
+    g_live2dLastFBO = 0;
+    g_live2dLastW = g_live2dLastH = 0;
+    if (g_extFBOGLTex || g_extFBOEGLImage != EGL_NO_IMAGE_KHR)
+    {
+        Live2DGL::Scope scope;
+        if (scope.ok())
+        {
+            if (g_extFBOGLTex)
+                glDeleteTextures(1, &g_extFBOGLTex);
+            if (g_extFBOEGLImage != EGL_NO_IMAGE_KHR)
+                eglDestroyImage(Live2DGL::GetEglDisplay(), g_extFBOEGLImage);
+        }
+        g_extFBOGLTex = 0;
+        g_extFBOEGLImage = EGL_NO_IMAGE_KHR;
+    }
+    if (g_extFBOBackendTex)
+    {
+        krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
+        if (backend)
+        {
+            krkrsdl3::tTVPCompositorLock lk;
+            backend->DestroyTexture(g_extFBOBackendTex);
+        }
+        g_extFBOBackendTex = nullptr;
+    }
+    g_extFBOWidth = g_extFBOHeight = 0;
+}
+
+void Live2DWaitExternalTextureIdle()
+{
+    if (!g_extFBOBackendTex)
+        return;
+    krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
+    if (backend)
+    {
+        krkrsdl3::tTVPCompositorLock lock;
+        backend->WaitExternalTextureIdle();
+    }
+}
 
 // 主线程：非阻塞尝试取回上一帧后台读回结果并写入 TJS Layer。
 // 返回 0=无任务，1=仍在读回（忙），2=成功写入图层，3=读回失败/无图层。
@@ -1199,6 +1452,12 @@ bool Live2DPumpPreviousReadback(void *layerObj)
 bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj)
 {
     if (!layerObj || w <= 0 || h <= 0) return false;
+
+    // GPU 直通：FBO 使用后端导出的共享纹理时，直接绑定到图层 GPU 源，无需回读。
+    if (Live2DTryPresentGPU(fbo, tex, w, h, layerObj))
+        return true;
+    // 不能直通（不支持的图层尺寸/后端）时解除旧的 GPU 绑定，走原有读回路径
+    g_live2dLayerSource.Detach();
 
     if (EnsureReadbackWorker() && !g_rb.workerFailed) {
         if (g_rb.jobActive) {

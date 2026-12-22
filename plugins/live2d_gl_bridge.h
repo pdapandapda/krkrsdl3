@@ -43,6 +43,15 @@ int Live2DTryPumpPreviousReadback(void *layerObj);
 bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
 void Live2DFlushPendingReadback();
 
+// GPU 直通路径（Vulkan 后端可用时）：创建后端导出的外部共享纹理并导入到
+// 插件 GL 上下文，作为 Live2D 内部 FBO 的颜色纹理（无需 CPU 回读）。
+// 返回可附加到 FBO 的 GL 纹理 id；不支持或失败返回 0（调用方回退到本地纹理）。
+unsigned int Live2DCreateExternalFBOTexture(int width, int height);
+// 解绑图层 GPU 源并释放外部 FBO 纹理及其后端纹理（FBO 销毁/重建前调用）。
+void Live2DDestroyExternalFBOTexture();
+// 外部 GL 即将写入共享纹理前调用（等待后端此前采样完成）。
+void Live2DWaitExternalTextureIdle();
+
 // KTX/PNG 纹理加载（返回当前 GL 上下文里的 GL 纹理 id；失败返回 0）。
 extern "C" unsigned int LoadKtxTexture(const unsigned char *data, std::size_t dataSize);
 extern "C" unsigned int LoadPngTexture(const unsigned char *data, std::size_t dataSize);

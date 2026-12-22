@@ -188,13 +188,31 @@ bool tTVPGPULayerCompositor::DrawImage(tTJSNI_BaseLayer* node,
     if (!node || !node->MainImage)
         return true;
     iTVPBaseBitmap* bmp = node->MainImage;
-    iTVPTexture2D* cpuTex = bmp->GetTexture();
-    void* gpu = EnsureSourceTexture(cpuTex);
-    if (!gpu)
-        return false;
-
-    const int iw = (int)cpuTex->GetWidth();
-    const int ih = (int)cpuTex->GetHeight();
+    int iw = 0, ih = 0;
+    void* gpu = nullptr;
+    bool useGpuSource = false;
+    if (node->GpuSource && node->GpuSource->GetTexture())
+    {
+        const int sw = node->GpuSource->GetWidth();
+        const int sh = node->GpuSource->GetHeight();
+        if (sw > 0 && sh > 0 && sw == (int)bmp->GetWidth() && sh == (int)bmp->GetHeight())
+        {
+            iw = sw;
+            ih = sh;
+            gpu = node->GpuSource->GetTexture();
+            useGpuSource = true;
+        }
+    }
+    iTVPTexture2D* cpuTex = nullptr;
+    if (!useGpuSource)
+    {
+        cpuTex = bmp->GetTexture();
+        gpu = EnsureSourceTexture(cpuTex);
+        if (!gpu)
+            return false;
+        iw = (int)cpuTex->GetWidth();
+        ih = (int)cpuTex->GetHeight();
+    }
     const int imgX = originX + node->ImageLeft;
     const int imgY = originY + node->ImageTop;
 
@@ -212,10 +230,32 @@ bool tTVPGPULayerCompositor::DrawImage(tTJSNI_BaseLayer* node,
     if (sx0 < 0 || sy0 < 0 || sx1 > iw || sy1 > ih)
         return false;
 
-    const float u0 = (float)sx0 / (float)iw;
-    const float v0 = (float)sy0 / (float)ih;
-    const float u1 = (float)sx1 / (float)iw;
-    const float v1 = (float)sy1 / (float)ih;
+    float u0, v0, u1, v1;
+    if (useGpuSource)
+    {
+        // 外部 GPU 纹理通常与图层位图同尺寸；gl 导出的纹理需要 flipY
+        const float fw = (float)node->GpuSource->GetWidth();
+        const float fh = (float)node->GpuSource->GetHeight();
+        u0 = (float)sx0 / fw;
+        u1 = (float)sx1 / fw;
+        if (node->GpuSource->GetFlipY())
+        {
+            v0 = 1.0f - (float)sy0 / fh;
+            v1 = 1.0f - (float)sy1 / fh;
+        }
+        else
+        {
+            v0 = (float)sy0 / fh;
+            v1 = (float)sy1 / fh;
+        }
+    }
+    else
+    {
+        u0 = (float)sx0 / (float)iw;
+        v0 = (float)sy0 / (float)ih;
+        u1 = (float)sx1 / (float)iw;
+        v1 = (float)sy1 / (float)ih;
+    }
 
     backend_->SetBlend(blendMode, Clamp01(opacity), nullptr, nullptr);
     backend_->DrawRect(gpu, (float)(vis.left - ctx.ox), (float)(vis.top - ctx.oy),

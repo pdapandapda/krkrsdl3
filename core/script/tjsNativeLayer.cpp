@@ -23,6 +23,79 @@
 #include "tjsNativeRect.h"
 
 //---------------------------------------------------------------------------
+// tTVPLayerGPUSource: external GPU content source for a Layer
+//---------------------------------------------------------------------------
+void tTVPLayerGPUSource::Attach(tTJSNI_BaseLayer* layer)
+{
+    if (layer_ == layer)
+        return;
+    Detach();
+    if (!layer)
+        return;
+    tTVPLayerGPUSource* old = layer->GetGPUSource();
+    if (old && old != this)
+        old->OnLayerDestroyed();
+    layer->SetGPUSource(this);
+    layer_ = layer;
+    texture_ = nullptr;
+    width_ = height_ = 0;
+    flipY_ = false;
+}
+
+void tTVPLayerGPUSource::Detach()
+{
+    if (layer_)
+    {
+        if (layer_->GetGPUSource() == this)
+            layer_->SetGPUSource(nullptr);
+        layer_ = nullptr;
+    }
+    texture_ = nullptr;
+    width_ = height_ = 0;
+}
+
+void tTVPLayerGPUSource::Materialize(tTJSNI_BaseLayer* layer)
+{
+    if (materialize_ && layer)
+        materialize_(materializeOpaque_, layer);
+}
+
+void tTJSNI_BaseLayer::SetGPUSource(tTVPLayerGPUSource* src)
+{
+    GpuSource = src;
+}
+tTJSNI_BaseLayer* tTJSNI_BaseLayer::FindVisibleAliasLayer()
+{
+    if (!MainImage)
+        return nullptr;
+    if (Visible && Opacity != 0)
+        return this;
+    iTVPTexture2D* tex = MainImage->GetTexture();
+    if (!tex)
+        return nullptr;
+    tTJSNI_BaseLayer* root = this;
+    while (root->Parent)
+        root = root->Parent;
+    tTJSNI_BaseLayer* found = nullptr;
+    auto dfs = [&](auto&& self, tTJSNI_BaseLayer* n) -> void {
+        if (!n || found)
+            return;
+        if (n != this && n->Visible && n->Opacity != 0 && n->MainImage &&
+            n->MainImage->GetTexture() == tex)
+        {
+            found = n;
+            return;
+        }
+        const tjs_int cnt = n->Children.GetCount();
+        for (tjs_int i = 0; i < cnt && !found; ++i)
+            self(self, n->Children[i]);
+    };
+    dfs(dfs, root);
+    return found;
+}
+//---------------------------------------------------------------------------
+
+//---------------------------------------------------------------------------
 // global flags
 //---------------------------------------------------------------------------
 bool TVPFreeUnusedLayerCache = false;
@@ -399,6 +472,7 @@ tTJSNI_BaseLayer::tTJSNI_BaseLayer()
 
     // image buffer management
     MainImage = NULL;
+    GpuSource = NULL;
     CanHaveImage = true;
     ProvinceImage = NULL;
     ImageLeft = 0;
@@ -448,6 +522,11 @@ tTJSNI_BaseLayer::tTJSNI_BaseLayer()
 //---------------------------------------------------------------------------
 tTJSNI_BaseLayer::~tTJSNI_BaseLayer()
 {
+    if (GpuSource)
+    {
+        GpuSource->OnLayerDestroyed();
+        GpuSource = nullptr;
+    }
     tTVPTempBitmapHolder::Release();
 }
 //---------------------------------------------------------------------------
@@ -8994,6 +9073,7 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ affineCopy)
 
     if (numparams >= 14 && param[13]->Type() != tvtVoid)
         clear = 0 != (tjs_int)*param[13];
+
 
     if (param[5]->operator bool())
     {

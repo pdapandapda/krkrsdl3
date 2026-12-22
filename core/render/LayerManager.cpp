@@ -1235,6 +1235,22 @@ bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
     return ok;
 }
 //---------------------------------------------------------------------------
+void tTVPLayerManager::MaterializeExternalGPULayers()
+{
+    if (!Primary)
+        return;
+    auto walk = [&](auto&& self, tTJSNI_BaseLayer* l) -> void {
+        if (!l)
+            return;
+        if (l->GpuSource)
+            l->GpuSource->Materialize(l);
+        const tjs_int n = l->Children.GetCount();
+        for (tjs_int i = 0; i < n; ++i)
+            self(self, l->Children[i]);
+    };
+    walk(walk, Primary);
+}
+//---------------------------------------------------------------------------
 void tTVPLayerManager::NotifyUpdateRegionFixed()
 {
     // called by primary layer, notifying final update region is fixed

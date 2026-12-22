@@ -537,6 +537,8 @@ public:
         if (canvasW <= 0) canvasW = 1920;
         if (canvasH <= 0) canvasH = 1080;
         EnsureInternalFBO(canvasW, canvasH);
+        // 外部共享纹理即将被 GL 写入：先等待后端此前对该纹理的合成采样完成
+        Live2DWaitExternalTextureIdle();
 
         glBindFramebuffer(GL_FRAMEBUFFER, internalFbo_);
         glViewport(0, 0, fboW_, fboH_);
@@ -1087,14 +1089,20 @@ private:
         if (internalFbo_ && fboW_ == w && fboH_ == h) return;
         DestroyInternalFBO();
         glGenFramebuffers(1, &internalFbo_);
-        glGenTextures(1, &fboTex_);
-        glBindTexture(GL_TEXTURE_2D, fboTex_);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        // 引擎 Vulkan 后端可用时，FBO 颜色纹理使用后端导出的共享纹理（EGL 导入），
+        // 后续 GPU 合成器可直接采样，无需 glReadPixels 回读。
+        fboTex_ = Live2DCreateExternalFBOTexture(w, h);
+        externalFbo_ = (fboTex_ != 0);
+        if (!externalFbo_) {
+            glGenTextures(1, &fboTex_);
+            glBindTexture(GL_TEXTURE_2D, fboTex_);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, internalFbo_);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, fboTex_, 0);
@@ -1112,7 +1120,14 @@ private:
         if (mosaicSrcTex_) { glDeleteTextures(1, &mosaicSrcTex_); mosaicSrcTex_ = 0; }
         mosaicTexW_ = mosaicTexH_ = 0;
         if (blitProgram_) { glDeleteProgram(blitProgram_); blitProgram_ = 0; }
-        if (fboTex_) { glDeleteTextures(1, &fboTex_); fboTex_ = 0; }
+        if (externalFbo_) {
+            Live2DDestroyExternalFBOTexture();
+            externalFbo_ = false;
+            fboTex_ = 0;
+        } else if (fboTex_) {
+            glDeleteTextures(1, &fboTex_);
+            fboTex_ = 0;
+        }
         if (internalFbo_) { glDeleteFramebuffers(1, &internalFbo_); internalFbo_ = 0; }
         fboW_ = fboH_ = 0;
     }
@@ -1214,6 +1229,7 @@ private:
 
     GLuint internalFbo_ = 0;
     GLuint fboTex_ = 0;
+    bool externalFbo_ = false;
     GLsizei fboW_ = 0;
     GLsizei fboH_ = 0;
     GLuint blitProgram_ = 0;

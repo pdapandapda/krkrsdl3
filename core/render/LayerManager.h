@@ -515,6 +515,8 @@ public:
     virtual void UpdateToDrawDevice() override;
     // GPU 图层合成：成功则整帧已渲染到 comp 的后端目标（不再 CPU 合成）
     bool UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp, int width, int height);
+    // CPU 合成回退前，把绑定了外部 GPU 内容源的图层同步物化回 MainImage
+    void MaterializeExternalGPULayers();
     void NotifyUpdateRegionFixed();
 
 public:

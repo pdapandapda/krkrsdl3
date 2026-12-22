@@ -156,12 +156,70 @@ class tTJSNI_BaseWindow;
 class tTVPBaseBitmap;
 class tTVPLayerManager;
 class tTVPGPULayerCompositor;
+//---------------------------------------------------------------------------
+// 图层外部 GPU 内容源（Live2D / E-mote 等直接交付 GPU 纹理，避免 GPU->CPU->GPU 回读）
+//
+// 使用约定：
+//   - 插件持有 tTVPLayerGPUSource 对象并调用 Attach(layer) 绑定到图层；
+//     绘制完成后 SetTexture(backendTextureHandle, w, h) 更新采样纹理。
+//   - 图层被销毁时自动调用 OnLayerDestroyed()，对象仍可安全复用/重建绑定。
+//   - 插件在销毁纹理或自身析构前必须调用 Detach()。
+//   - GPU 合成器优先采样该外部纹理；CPU 合成回退（转场/软件合成/关闭 GPU 图层）
+//     时通过 SetMaterialize 提供的回调把当前内容同步写回 Layer MainImage。
+//---------------------------------------------------------------------------
+class tTVPLayerGPUSource
+{
+public:
+    typedef void (*MaterializeFn)(void* opaque, tTJSNI_BaseLayer* layer);
+
+    tTVPLayerGPUSource() = default;
+    ~tTVPLayerGPUSource() { Detach(); }
+    tTVPLayerGPUSource(const tTVPLayerGPUSource&) = delete;
+    tTVPLayerGPUSource& operator=(const tTVPLayerGPUSource&) = delete;
+
+    void Attach(tTJSNI_BaseLayer* layer);
+    void Detach();
+
+    void SetTexture(void* texture, int width, int height)
+    {
+        texture_ = texture;
+        width_ = width;
+        height_ = height;
+    }
+    void SetFlipY(bool flip) { flipY_ = flip; }
+    void SetMaterialize(MaterializeFn fn, void* opaque)
+    {
+        materialize_ = fn;
+        materializeOpaque_ = opaque;
+    }
+
+    void* GetTexture() const { return texture_; }
+    int GetWidth() const { return width_; }
+    int GetHeight() const { return height_; }
+    bool GetFlipY() const { return flipY_; }
+    tTJSNI_BaseLayer* GetLayer() const { return layer_; }
+    void Materialize(tTJSNI_BaseLayer* layer);
+
+    void OnLayerDestroyed() { layer_ = nullptr; }
+
+private:
+    tTJSNI_BaseLayer* layer_ = nullptr;
+    void* texture_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+    bool flipY_ = false;
+    MaterializeFn materialize_ = nullptr;
+    void* materializeOpaque_ = nullptr;
+};
+
+//---------------------------------------------------------------------------
 class tTJSNI_BaseLayer : public tTJSNativeInstance,
                          public tTVPDrawable,
                          public tTVPCompactEventCallbackIntf
 {
     friend class tTVPLayerManager;
     friend class tTVPGPULayerCompositor;
+    friend class tTVPLayerGPUSource;
     friend iTJSDispatch2* TVPGetObjectFrom_NI_BaseLayer(tTJSNI_BaseLayer* layer);
 
 protected:
@@ -401,6 +459,16 @@ public:
 
     //-------------------------------------------- image buffer management --
     tTVPBaseTexture* MainImage;
+
+    // 外部 GPU 内容源（Live2D / E-mote 直接交付纹理）；nullptr 表示使用 MainImage 上传
+    tTVPLayerGPUSource* GpuSource;
+
+public:
+    void SetGPUSource(tTVPLayerGPUSource* src);
+    tTVPLayerGPUSource* GetGPUSource() const { return GpuSource; }
+    // 查找共享本层图像纹理的可见别名图层（KAG 常把 GLES 输出写入隐藏工作层，
+    // 再由共享同一纹理的可见层展示）；找不到返回 nullptr
+    tTJSNI_BaseLayer* FindVisibleAliasLayer();
 
 protected:
     bool CanHaveImage; // whether the layer can have image

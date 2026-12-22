@@ -462,6 +462,10 @@ static tTJSVariant makeLayerGetter(EmotePlayer* player, emotemotionref* motion, 
 #define getprop(d, p) getprop_t(d, p, )
 EmotePlayer::~EmotePlayer()
 {
+    if (gpuSource.GetLayer() && gpuTargetHandle)
+        gpuSource.Materialize(gpuSource.GetLayer());
+    gpuSource.Detach();
+    gpuTargetHandle = nullptr;
     // 渲染目标由 core/render 的 2D 渲染器统一管理
     krkrsdl3::iTVPRenderBackend* renderer = krkrsdl3::TVPGetRenderBackend();
     if (renderer)
@@ -913,6 +917,36 @@ void EmotePlayer::prepareFrame()
     _hitFrame.height = _limitArea.viewH > 0 ? _limitArea.viewH : _limitArea.height;
 }
 
+void EmotePlayer::gpuMaterializeCb(void* opaque, tTJSNI_BaseLayer* layer)
+{
+    if (opaque)
+        static_cast<EmotePlayer*>(opaque)->materializeToLayer(layer);
+}
+
+void EmotePlayer::materializeToLayer(tTJSNI_BaseLayer* layer)
+{
+    if (!layer || !gpuTargetHandle || gpuTargetW <= 0 || gpuTargetH <= 0)
+        return;
+    krkrsdl3::iTVPRenderBackend* renderer = krkrsdl3::TVPGetRenderBackend();
+    if (!renderer || renderer != gpuTargetRenderer)
+        return;
+    int pitch = 0;
+    uint8_t* pixels = renderer->LockTarget(gpuTargetHandle, pitch);
+    if (!pixels)
+        return;
+    tjs_uint8* buff = (tjs_uint8*)layer->GetMainImagePixelBufferForWrite();
+    if (buff)
+    {
+        const tjs_int dstPitch = layer->GetMainImagePixelBufferPitch();
+        const int copyBytes = gpuTargetW * 4;
+        for (int y = 0; y < gpuTargetH; y++)
+            std::memcpy(buff + (size_t)y * dstPitch, pixels + (size_t)y * pitch, copyBytes);
+        layer->SetImageModified(true);
+        layer->Update();
+    }
+    renderer->UnlockTarget(gpuTargetHandle);
+}
+
 void EmotePlayer::draw(iTJSDispatch2* objthis)
 {
     withD3DAdaptor = withoutAdaptor = false;
@@ -994,14 +1028,39 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         emtEngine.draw(renderer, target, _limitArea, maskTarget);
         if (!withD3DAdaptor)
         {
-            // 回读 CPU 像素并交给图层（GL 后端经 glReadPixels，软渲染后端零拷贝）
-            int pitch = 0;
-            uint8_t* pixels = renderer->LockTarget(target, pitch);
-            tjs_uint8* buff = (tjs_uint8*)ths->GetMainImagePixelBufferForWrite();
-            if (buff && pixels)
-                std::memcpy(buff, pixels, (size_t)_width * _height * 4);
-            renderer->UnlockTarget(target);
-            ths->Update();
+            const tjs_int layerW = (tjs_int)ths->GetImageWidth();
+            const tjs_int layerH = (tjs_int)ths->GetImageHeight();
+            void* targetTex =
+                renderer->IsHardware() ? renderer->GetTargetTexture(target) : nullptr;
+            if (targetTex && _width > 0 && _height > 0 && layerW == _width && layerH == _height)
+            {
+                // GPU 直通：目标纹理直接挂到图层，由 GPU 合成器零回读采样；
+                // 仅转场/软件回退等 CPU 合成场景才通过回调物化像素。
+                gpuTargetRenderer = renderer;
+                gpuTargetHandle = target;
+                gpuTargetW = _width;
+                gpuTargetH = _height;
+                gpuSource.SetMaterialize(&EmotePlayer::gpuMaterializeCb, this);
+                gpuSource.Attach(ths);
+                gpuSource.SetFlipY(false);
+                gpuSource.SetTexture(targetTex, (int)_width, (int)_height);
+                // 保留图层刷新通知（不写 CPU 像素），与原回读路径副作用一致
+                ths->SetImageModified(true);
+                ths->Update();
+            }
+            else
+            {
+                // 软件渲染后端或尺寸不匹配：回读 CPU 像素并交给图层
+                gpuSource.Detach();
+                gpuTargetHandle = nullptr;
+                int pitch = 0;
+                uint8_t* pixels = renderer->LockTarget(target, pitch);
+                tjs_uint8* buff = (tjs_uint8*)ths->GetMainImagePixelBufferForWrite();
+                if (buff && pixels)
+                    std::memcpy(buff, pixels, (size_t)_width * _height * 4);
+                renderer->UnlockTarget(target);
+                ths->Update();
+            }
         }
     }
 }
@@ -1454,6 +1513,8 @@ void EmotePlayer::ResetDrawArea(tjs_int width, tjs_int height)
         krkrsdl3::iTVPRenderBackend* renderer = krkrsdl3::TVPGetRenderBackend();
         if (renderer)
         {
+            gpuSource.Detach();
+            gpuTargetHandle = nullptr;
             if (_target)
             {
                 renderer->DestroyTarget(_target);
