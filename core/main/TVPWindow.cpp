@@ -753,6 +753,39 @@ void TVPWindow::SetFullScreenMode(bool isFull)
     OnResize();
 }
 //---------------------------------------------------------------------------
+void TVPWindow::UpdateLayeredPixels(const void* pixels, int pitch, int width, int height)
+{
+    if (!pixels || width <= 0 || height <= 0 || pitch <= 0)
+        return;
+    krkrsdl3::tTVPCompositorLock lk;
+    krkrsdl3::iTVPRenderBackend* backend = krkrsdl3::TVPGetRenderBackend();
+    if (!backend || !pSprite)
+        return;
+    LayeredContent = true;
+    // 结束可能存在的借用纹理（GPU 零拷贝别名），恢复为本窗口自有贴图
+    if (pSprite->borrowedTexture)
+    {
+        pSprite->texture = nullptr;
+        pSprite->borrowedTexture = false;
+    }
+    if (!pSprite->texture || pSprite->width != width || pSprite->height != height)
+    {
+        if (pSprite->texture)
+            krkrsdl3::TVPDestroyTexture(pSprite);
+        pSprite->width = width;
+        pSprite->height = height;
+        krkrsdl3::TVPCreateTexture(*pSprite);
+    }
+    if (!pSprite->texture)
+        return;
+    krkrsdl3::TVPUpdateTexture(pSprite, const_cast<uint8_t*>((const uint8_t*)pixels),
+                               width, height, pitch);
+    pSprite->isVisible = true;
+    LayerWidth = width;
+    LayerHeight = height;
+    BringToFront();
+}
+//---------------------------------------------------------------------------
 bool TVPWindow::GetWindowActive() const
 {
     return TVPGetActiveWindow() == this;
@@ -1070,6 +1103,12 @@ void TVPGetDrawDeviceFrameCosts(double* updateMs, double* showMs)
 //---------------------------------------------------------------------------
 void TVPWindow::UpdateContent()
 {
+    if (LayeredContent)
+    {
+        // 内容由 layeredwindow() 提供：跳过常规图层合成/呈现，保留上传的像素
+        EndUpdate();
+        return;
+    }
     if (DrawDevice)
     {
         // is called from event dispatcher
@@ -1090,6 +1129,8 @@ void TVPWindow::UpdateContent()
 //---------------------------------------------------------------------------
 void TVPWindow::DeliverDrawDeviceShow()
 {
+    if (LayeredContent)
+        return;
     // call DrawDevice->Show, at VBlank
     if (DrawDevice)
         DrawDevice->Show();

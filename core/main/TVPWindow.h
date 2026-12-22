@@ -114,6 +114,7 @@ class TVPWindow : public iTVPLayerTreeOwner
     bool in_mode_ = false; // is modal
     int modal_result_ = 0;
     bool Closed = false; // 已与脚本对象脱离（NotifyWindowClose 后）
+    bool LayeredContent = false; // 内容由 layeredwindow() 外部提供
 
 protected:
     tTVPMouseCursorState MouseCursorState = mcsVisible;
@@ -210,6 +211,10 @@ public:
     // 各 DrawDevice 自行把呈现源（软渲染 iTVPTexture2D / D3D 合成目标）转化为
     // compositor 贴图后调用本入口
     void PresentTexture(void* texture, tjs_int w, tjs_int h);
+    // 分层窗口内容（layeredwindow.dll 兼容）：直接上传调用方给定的 32bpp 图像到本窗口 sprite，
+    // 并暂停常规 DrawDevice 输出，直到本窗口被销毁
+    void UpdateLayeredPixels(const void* pixels, int pitch, int width, int height);
+    bool IsLayeredContent() const { return LayeredContent; }
     void GetVideoOffset(tjs_int& ofsx, tjs_int& ofsy)
     {
         ofsx = 0;
