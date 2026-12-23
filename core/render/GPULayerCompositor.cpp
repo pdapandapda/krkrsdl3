@@ -95,6 +95,18 @@ void tTVPGPULayerCompositor::DestroyResources()
         }
     }
     groups_.clear();
+    for (auto& t : transTextures_)
+    {
+        if (t.gpu)
+            backend_->DestroyTexture(t.gpu);
+        t.gpu = nullptr;
+    }
+    transTextures_.clear();
+    if (transScratch_)
+    {
+        delete transScratch_;
+        transScratch_ = nullptr;
+    }
     if (dummyTex_)
     {
         backend_->DestroyTexture(dummyTex_);
@@ -233,7 +245,59 @@ bool tTVPGPULayerCompositor::DrawImage(tTJSNI_BaseLayer* node,
         }
     }
     iTVPTexture2D* cpuTex = nullptr;
-    if (!useGpuSource)
+    if (!useGpuSource && node->InTransition && !node->TransWithChildren &&
+        node->DivisibleTransHandler)
+    {
+        // 叶子层可分割转场（如 KAG 的 transFrom/transTo）：在 CPU 上按当前进度计算
+        // 该图层的转场结果（与 CPU 路径同一 handler），再上传成普通 GPU 纹理参与
+        // 本帧 GPU 合成；这样其余图层（尤其 Live2D Vulkan 直读目标）不再整帧回退
+        // CPU，也不会物化/显示静态回退图。
+        int tw = (int)bmp->GetWidth();
+        int th = (int)bmp->GetHeight();
+        if (tw <= 0 || th <= 0)
+            return GpuFail(__LINE__);
+        TransTex* tt = nullptr;
+        for (auto& e : transTextures_)
+        {
+            if (e.node == node)
+            {
+                tt = &e;
+                break;
+            }
+        }
+        if (!tt)
+        {
+            transTextures_.emplace_back();
+            tt = &transTextures_.back();
+            tt->node = node;
+        }
+        if (!tt->gpu || tt->width != tw || tt->height != th)
+        {
+            if (tt->gpu)
+                backend_->DestroyTexture(tt->gpu);
+            tt->gpu = backend_->CreateTexture(tw, th);
+            tt->width = tw;
+            tt->height = th;
+            if (!tt->gpu)
+                return GpuFail(__LINE__);
+        }
+        if (!transScratch_)
+            transScratch_ = new tTVPBaseTexture(tw, th, 32);
+        else if ((int)transScratch_->GetWidth() != tw ||
+                 (int)transScratch_->GetHeight() != th)
+            transScratch_->SetSize(tw, th);
+        tTVPRect sr(0, 0, tw, th);
+        transScratch_->Fill(sr, 0);
+        node->DoDivisibleTransition(transScratch_, 0, 0, sr);
+        backend_->UpdateTexture(tt->gpu,
+                                (const uint8_t*)transScratch_->GetScanLine(0),
+                                tw, th, transScratch_->GetPitchBytes());
+        gpu = tt->gpu;
+        iw = tw;
+        ih = th;
+        useGpuSource = false;
+    }
+    else if (!useGpuSource)
     {
         cpuTex = bmp->GetTexture();
         gpu = EnsureSourceTexture(cpuTex);
@@ -356,7 +420,12 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
             return true;
     }
     if (node->InTransition)
-        return GpuFail(__LINE__);
+    {
+        // 仅支持无子层的 divisible 转场（在 DrawImage 内计算转场结果）；
+        // 带子层的树形转场仍交给 CPU 完整路径。
+        if (node->TransWithChildren || !node->DivisibleTransHandler || !node->MainImage)
+            return GpuFail(__LINE__);
+    }
 
     const int ox = parentOriginX + node->Rect.left;
     const int oy = parentOriginY + node->Rect.top;

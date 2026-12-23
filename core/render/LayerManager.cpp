@@ -1214,8 +1214,15 @@ bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
             return;
         if (l->InTransition || l->DivisibleTransHandler || l->GiveUpdateTransHandler)
         {
-            hasTransition = true;
-            return;
+            // 无子层的 divisible 转场由 GPU 合成器在 DrawImage 内逐层计算后合成，
+            // 不需要整帧回退 CPU；带子层/其他类型转场仍回退 CPU 完整路径。
+            const bool gpuSupported = l->InTransition && !l->TransWithChildren &&
+                                      l->DivisibleTransHandler && l->MainImage;
+            if (!gpuSupported)
+            {
+                hasTransition = true;
+                return;
+            }
         }
         for (tjs_int i = 0; i < l->Children.GetCount(); ++i)
             self(self, l->Children[i]);

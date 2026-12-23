@@ -66,6 +66,12 @@ private:
         int width = 0, height = 0;
         uint64_t usedFrame = 0;
     };
+    struct TransTex
+    {
+        tTJSNI_BaseLayer* node = nullptr;
+        void* gpu = nullptr;
+        int width = 0, height = 0;
+    };
 
     bool RenderNode(tTJSNI_BaseLayer* node,
                     int parentOriginX,
@@ -94,6 +100,9 @@ private:
     void* dummyTex_ = nullptr;
     std::vector<SourceTex> sources_;
     std::vector<GroupTarget*> groups_;
+    std::vector<TransTex> transTextures_;
+    // CPU 侧转场临时位图（仅用于叶子层 DivisibleTransition 计算，随后上传 GPU 纹理）
+    class tTVPBaseTexture* transScratch_ = nullptr;
     uint64_t frameId_ = 0;
     bool rendered_ = false;
 };
