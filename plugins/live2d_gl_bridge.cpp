@@ -949,6 +949,24 @@ EGLDisplay GetEglDisplay() { return g_eglDpy; }
 EGLContext GetEglContext() { return g_eglCtx; }
 EGLConfig GetEglConfig() { return g_eglCfg; }
 
+void Shutdown()
+{
+    g_depth = 0;
+    if (g_eglDpy != EGL_NO_DISPLAY)
+    {
+        eglBindAPI(EGL_OPENGL_ES_API);
+        eglMakeCurrent(g_eglDpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_eglCtx != EGL_NO_CONTEXT)
+        {
+            eglDestroyContext(g_eglDpy, g_eglCtx);
+            g_eglCtx = EGL_NO_CONTEXT;
+        }
+        eglTerminate(g_eglDpy);
+        g_eglDpy = EGL_NO_DISPLAY;
+    }
+    g_eglCfg = nullptr;
+}
+
 } // namespace Live2DGL
 
 // ---------------------------------------------------------------------------
@@ -1532,4 +1550,47 @@ void Live2DFlushPendingReadback()
             glDeleteSync(g_rb.pendingFence);
         g_rb.pendingFence = nullptr;
     }
+}
+
+void Live2DShutdown()
+{
+    // 1) 停后台读回线程（避免它在主上下文销毁后还碰共享 EGL 上下文）
+    {
+        std::lock_guard<std::mutex> lk(g_rb.mtx);
+        g_rb.stop = true;
+    }
+    g_rb.cv.notify_all();
+    if (g_rb.thread.joinable())
+        g_rb.thread.join();
+
+    // 2) 丢弃 pending fence / 任务状态
+    if (g_rb.pendingFence)
+    {
+        if (Live2DGL::Enter())
+        {
+            glDeleteSync(g_rb.pendingFence);
+            Live2DGL::Leave();
+        }
+        g_rb.pendingFence = nullptr;
+    }
+    g_rb.jobActive = false;
+    g_rb.jobPending = false;
+    g_rb.jobDone = false;
+    g_rb.jobFence = nullptr;
+    g_rb.pendingFence = nullptr;
+
+    // 3) 先销毁共享后台上下文，再销毁主上下文/display
+    EGLDisplay dpy = Live2DGL::GetEglDisplay();
+    if (dpy != EGL_NO_DISPLAY && g_rb.workerCtx != EGL_NO_CONTEXT)
+    {
+        eglBindAPI(EGL_OPENGL_ES_API);
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroyContext(dpy, g_rb.workerCtx);
+        g_rb.workerCtx = EGL_NO_CONTEXT;
+    }
+    g_rb.workerReady = false;
+    g_rb.workerInitDone = true;
+    g_rb.initTried = true;
+    g_rb.workerFailed = true;
+    Live2DGL::Shutdown();
 }

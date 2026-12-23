@@ -415,8 +415,14 @@ public:
         g_activeModels.erase(
             std::remove(g_activeModels.begin(), g_activeModels.end(), this),
             g_activeModels.end());
-        DestroyInternalFBO();
-        ReleaseTextures();
+        // 析构发生在脚本引擎销毁阶段/退出阶段，主线程当前可能没有插件 EGL
+        // 上下文（Vulkan 后端无 GL 上下文）：直接调 glDelete* 会崩溃/报错退出。
+        Live2DGL::Scope glScope;
+        if (glScope.ok())
+        {
+            DestroyInternalFBO();
+            ReleaseTextures();
+        }
     }
 
     bool LoadFromL2D(const std::vector<uint8_t> &zipData, const std::string &baseName) {
@@ -2142,3 +2148,10 @@ NCB_REGISTER_CLASS(Live2DModel) {
 }
 
 extern "C" void TVPRegisterKrkrLive2DPluginAnchor() {}
+
+// 退出阶段由宿主调用（SDL_AppQuit，Application->OnExit 之后）：停后台读回线程、
+// 销毁插件 EGL 上下文，确保过程干净、不报错退出。
+extern "C" void TVPShutdownLive2D()
+{
+    Live2DShutdown();
+}

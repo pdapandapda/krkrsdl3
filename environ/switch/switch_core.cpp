@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <thread>
 #include <chrono>
+#include <sys/stat.h>
+#include <cstring>
 #include <SDL3/SDL_log.h>
 
 static void SDLCALL SwitchLogCallback(void* userdata, int category, SDL_LogPriority priority, const char* message)
@@ -135,11 +137,13 @@ static void SwitchBenchMultiThread()
             msSerial / (msParallel > 0.0 ? msParallel : 1.0), acc);
 }
 
+static int g_vn_romfs_ok = 0;
+
 extern "C" void userAppInit(void)
 {
     SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
     SDL_SetLogOutputFunction(SwitchLogCallback, nullptr);
-    romfsInit();
+    g_vn_romfs_ok = R_SUCCEEDED(romfsInit()) ? 1 : 0;
     hidInitializeTouchScreen();
     socketInitializeDefault();
     nxlinkStdio();
@@ -158,7 +162,112 @@ extern "C" void userAppInit(void)
 extern "C" void userAppExit(void)
 {
     socketExit();
-    romfsExit();
+    if (g_vn_romfs_ok) { romfsExit(); g_vn_romfs_ok = 0; }
+}
+
+// 与其它内核一致的 libnx 退出清理：按依赖顺序释放服务，保留 socket 到最后
+// 以便 nxlink 日志连接一直可用；替代 libnx 默认 __appExit（默认路径不保证
+// 全部服务退出，Switch 可能报"软件出错"而不是干净返回）。
+extern "C" void __appExit(void)
+{
+    if (g_vn_romfs_ok) { romfsExit(); g_vn_romfs_ok = 0; }
+    fsdevUnmountAll();
+    fsExit();
+    timeExit();
+    hidExit();
+    appletExit();
+    smExit();
+    socketExit();
+}
+
+// 退出后回到 vnrun 前端：hbmenu 的 loader 会在当前 NRO 结束后链式加载
+// envSetNextLoad() 指定的 NRO。与 artemis/lune 等内核保持同一查找顺序。
+static int krkr_file_is_regular(const char *p)
+{
+    struct stat st;
+    return p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+extern "C" void SwitchReturnToFrontend(const char *self_path)
+{
+    if (!envHasNextLoad())
+        return;
+    char dir[640];
+    dir[0] = 0;
+    if (self_path && self_path[0])
+    {
+        const char *slash = strrchr(self_path, '/');
+        if (slash)
+        {
+            size_t n = (size_t)(slash - self_path);
+            if (n >= sizeof(dir)) n = sizeof(dir) - 1;
+            memcpy(dir, self_path, n);
+            dir[n] = 0;
+        }
+    }
+    int want_debug = 0;
+    if (self_path)
+    {
+        const char *b = strrchr(self_path, '/');
+        b = b ? b + 1 : self_path;
+        if (strstr(b, "debug")) want_debug = 1;
+    }
+    static const char *const names[4] = {
+        "vnrun.nro", "vnrun-debug.nro",
+        "vnrun_switch.nro", "vnrun_switch-debug.nro"
+    };
+    static const int order_norm[4] = { 0, 1, 2, 3 };
+    static const int order_dbg[4] = { 1, 0, 3, 2 };
+    const int *ord = want_debug ? order_dbg : order_norm;
+    char parent[640];
+    parent[0] = 0;
+    if (dir[0])
+    {
+        size_t dl = strlen(dir);
+        const char *ks = "/kernels";
+        size_t kl = strlen(ks);
+        if (dl > kl && strcmp(dir + dl - kl, ks) == 0)
+        {
+            size_t n = dl - kl;
+            if (n >= sizeof(parent)) n = sizeof(parent) - 1;
+            memcpy(parent, dir, n);
+            parent[n] = 0;
+        }
+        else
+        {
+            const char *s2 = strrchr(dir, '/');
+            if (s2 && s2 != dir)
+            {
+                size_t n = (size_t)(s2 - dir);
+                if (n >= sizeof(parent)) n = sizeof(parent) - 1;
+                memcpy(parent, dir, n);
+                parent[n] = 0;
+            }
+        }
+    }
+    const char *dirs[4] = { dir, parent, "sdmc:/switch/vnrun", "sdmc:/switch" };
+    char cand[800];
+    char front[800];
+    front[0] = 0;
+    for (int d = 0; d < 4 && !front[0]; ++d)
+    {
+        if (!dirs[d] || !dirs[d][0]) continue;
+        for (int i = 0; i < 4 && !front[0]; ++i)
+        {
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], names[ord[i]]);
+            if (krkr_file_is_regular(cand)) { snprintf(front, sizeof(front), "%s", cand); break; }
+        }
+    }
+    if (!front[0])
+    {
+        const char *fb = "sdmc:/switch/vnrun/vnrun.nro";
+        if (krkr_file_is_regular(fb)) snprintf(front, sizeof(front), "%s", fb);
+    }
+    if (!front[0])
+        return;
+    char args[900];
+    snprintf(args, sizeof(args), "\"%s\"", front);
+    envSetNextLoad(front, args);
 }
 
 struct NxFingerPoint {

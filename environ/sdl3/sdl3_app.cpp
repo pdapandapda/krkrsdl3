@@ -15,12 +15,17 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <string>
 
 #ifdef _KRKRSDL3_SWITCH
 #include <switch.h>
 // 独立呈现线程（定义见文件后部）：SDL_AppInit 里就要启动，故前置声明
 static void StartPresentThread();
 static void StopPresentThread();
+// 自身 NRO 路径（argv[0]），退出时用于回退到 vnrun 前端
+static std::string g_switch_self_path;
+extern "C" void SwitchReturnToFrontend(const char *self_path);
+extern "C" void TVPShutdownLive2D();
 #endif
 #ifdef _KRKRSDL3_EMSCRIPTEN
 #include <emscripten.h>
@@ -513,6 +518,8 @@ static void ApplyVnDebugLogLevel()
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
 #ifdef _KRKRSDL3_SWITCH
+    if (argc > 0 && argv && argv[0] && argv[0][0])
+        g_switch_self_path = argv[0];
     /* NRO 文件名带 debug 后缀（krkr-debug.nro）开启全部诊断日志，
        普通 krkr.nro 为干净版（仅警告/错误）。 */
     {
@@ -2393,9 +2400,11 @@ SDL_AppResult SDL_Fail()
 
 void SDL_AppQuit(void* appstate, SDL_AppResult result)
 {
+    SDL_Log("[EXIT] AppQuit begin result=%d", (int)result);
 #ifdef _KRKRSDL3_SWITCH
     // 必须先停呈现线程：它每 60Hz 调 TVPRenderOnce，后端随后就要销毁
     StopPresentThread();
+    SDL_Log("[EXIT] present thread stopped");
 #endif
     // -dump=PATH：退出前把最后一帧落盘
     const char* dumpPath = krkrsdl3::TVPAutoTestDumpPath();
@@ -2409,8 +2418,17 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         delete Application;
         Application = NULL;
     }
+    SDL_Log("[EXIT] application destroyed");
+#ifdef _KRKRSDL3_SWITCH
+    // 脚本引擎销毁后 Live2D 模型/纹理已释放：停掉后台读回线程并销毁插件 EGL
+    // 上下文，避免退出阶段静态析构时还在无上下文的线程里调用 GL / egl，
+    // 导致 Switch 报错退出。
+    TVPShutdownLive2D();
+    SDL_Log("[EXIT] live2d shutdown done");
+#endif
     // 后端先于上下文销毁（GL 后端析构需要上下文仍有效）
     krkrsdl3::TVPShutdownRenderBackend();
+    SDL_Log("[EXIT] render backend shutdown done");
     if (tvp_glContext)
         SDL_GL_DestroyContext(tvp_glContext);
     if (tvp_renderer)
@@ -2427,8 +2445,14 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
 #ifdef _KRKRSDL3_SWITCH
     SwitchLogFlush();
 #endif
+    SDL_Log("[EXIT] window destroyed, calling SDL_Quit");
     SDL_Quit();
     TVPClearAllArguments();
+#ifdef _KRKRSDL3_SWITCH
+    // 全部 SDL/GPU/音频销毁完成后，把 loader 的下一个 NRO 指回 vnrun。
+    SwitchReturnToFrontend(g_switch_self_path.c_str());
+    SDL_Log("[EXIT] return-to-frontend requested");
+#endif
 }
 
 void TVPSetWindowTitle(const char* title)

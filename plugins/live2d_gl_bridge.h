@@ -13,6 +13,8 @@ void Leave();
 // 引擎当前是否为 GL 后端（opengl/gles3/gles2）；以及重新切回插件 EGL 上下文。
 bool EngineIsGLBackend();
 void MakeOwnContextCurrent();
+// 销毁插件自建的 EGL 上下文/display（退出阶段，所有 Live2D GL 使用结束后调用）
+void Shutdown();
 
 // 需要在插件入口包裹 GL 调用时使用的 RAII 包装。
 class Scope
@@ -42,6 +44,8 @@ bool Live2DPumpPreviousReadback(void *layerObj);
 int Live2DTryPumpPreviousReadback(void *layerObj);
 bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
 void Live2DFlushPendingReadback();
+// 退出阶段：停止后台读回线程并销毁插件的 EGL 上下文/display（幂等）
+void Live2DShutdown();
 
 // GPU 直通路径（Vulkan 后端可用时）：创建后端导出的外部共享纹理并导入到
 // 插件 GL 上下文，作为 Live2D 内部 FBO 的颜色纹理（无需 CPU 回读）。

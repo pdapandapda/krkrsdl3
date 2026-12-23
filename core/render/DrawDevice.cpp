@@ -585,11 +585,25 @@ void tTVPBasicDrawDevice::Update()
             }
         }
     }
+    const bool wasGpuFrame = LastFrameWasGPU;
     LastFrameWasGPU = false;
     krkrsdl3::TVPNoteCompositePath(false);
     // 外部 GPU 内容图层（Live2D/E-mote）在 CPU 合成前同步回读物化
     if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
+    {
+        // GPU 合成每帧都会清空 UpdateRegion（全帧重绘），CPU 合成却只重画
+        // UpdateRegion。若上一帧是 GPU 路径，DrawBuffer 里除当前脏矩形外的
+        // 像素仍是上次 CPU 帧（可能是很久以前）的旧内容：切回 CPU（例如
+        // 点击对话框触发转场）时，新旧画面会在脏矩形边界（对话框边界）
+        // 出现明显撕裂/拼接线。这里强制整屏失效一次，保证 DrawBuffer 完整。
+        if (wasGpuFrame)
+        {
+            tjs_int pw = 0, ph = 0;
+            if (lm->GetPrimaryLayerSize(pw, ph) && pw > 0 && ph > 0)
+                lm->AddUpdateRegion(tTVPRect(0, 0, pw, ph));
+        }
         lm->MaterializeExternalGPULayers();
+    }
     // すべての layer manager の UpdateToDrawDevice を呼ぶ
     Manager->UpdateToDrawDevice();
 }
