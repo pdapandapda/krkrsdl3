@@ -29,7 +29,9 @@ static std::recursive_mutex& CompositorMutex()
 }
 // 递归深度（每线程）。GL 上下文只能在最外层临界区结束时释放，
 // 嵌套的内层退出时还在同一段 GL 使用中。
-static thread_local int CompositorLockDepth = 0;
+// 递归深度：同一时刻只有持锁线程访问，解锁后归零，普通静态变量即可。
+// Switch/devkitA64 下 thread_local 首次 TLS 访问会崩溃，不能使用。
+static int CompositorLockDepth = 0;
 void TVPLockCompositor()
 {
     CompositorMutex().lock();

@@ -3,7 +3,9 @@
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_video.h>
 
+#ifndef __SWITCH__
 #include <dlfcn.h>
+#endif
 
 // 函数指针变量的定义（头文件里是 extern 声明）
 #define KRKR_GL_DEF(ret, name, args) PFN_##name##_t g_##name = nullptr;
@@ -20,6 +22,9 @@ bool g_hasVao = false;
 
 void EnsureLoaderHandles()
 {
+#if defined(__SWITCH__)
+    return; // Horizon has no dlopen(); SDL_GL_GetProcAddress covers EGL/GLES.
+#else
     if (!g_eglGetProcAddress)
     {
         void* h = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -40,6 +45,7 @@ void EnsureLoaderHandles()
                     (void* (*)(const unsigned char*))dlsym(h, "glXGetProcAddress");
         }
     }
+#endif
 }
 
 void* ResolveGL(const char* name)
@@ -48,6 +54,9 @@ void* ResolveGL(const char* name)
     void* p = (void*)SDL_GL_GetProcAddress(name);
     if (p)
         return p;
+#if defined(__SWITCH__)
+    return nullptr;
+#else
     EnsureLoaderHandles();
     if (g_eglGetProcAddress)
     {
@@ -62,6 +71,7 @@ void* ResolveGL(const char* name)
             return p;
     }
     return dlsym(RTLD_DEFAULT, name);
+#endif
 }
 
 #define KRKR_LOAD(name) \
