@@ -950,6 +950,7 @@ void KrkrGLES_SetRegisteredLayer(iTJSDispatch2 *layer)
     if (layer) layer->AddRef();
     if (g_registeredLayer) g_registeredLayer->Release();
     g_registeredLayer = layer;
+    spdlog::info("krkrgles: registered layer {} -> {}", (void *)g_registeredLayer, (void *)layer);
 }
 
 iTJSDispatch2 *KrkrGLES_GetRegisteredLayer()

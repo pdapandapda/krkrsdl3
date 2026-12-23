@@ -858,15 +858,15 @@ public:
                 bindLayer->SetImageModified(true);
                 tTVPRect rc(0, 0, targetW, targetH);
                 bindLayer->Update(rc);
-                if (!vkLogged_) {
-                    vkLogged_ = true;
+                if (!vkActiveLogged_) {
+                    vkActiveLogged_ = true;
                     spdlog::info("krkrlive2d: Vulkan direct render active (target {}x{} layer={} gray={} engineTex={})",
                                  targetW, targetH, (void *)bindLayer,
                                  (void *)backend->GetTargetTexture(vkTarget_), tex);
                 }
             }
-        } else if (!vkLogged_) {
-            vkLogged_ = true;
+        } else if (!vkNoLayerWarned_) {
+            vkNoLayerWarned_ = true;
             spdlog::warn("krkrlive2d: Vulkan render target ready but no registered layer yet");
         }
         L2DPerfOnDraw(tStart, std::chrono::steady_clock::now(), 0.0, -1.0);
@@ -1619,7 +1619,8 @@ private:
 
     bool loaded_ = false;
     bool useVulkan_ = false;
-    bool vkLogged_ = false;
+    bool vkNoLayerWarned_ = false;
+    bool vkActiveLogged_ = false;
     void *vkTarget_ = nullptr;
     int vkTargetW_ = 0;
     int vkTargetH_ = 0;

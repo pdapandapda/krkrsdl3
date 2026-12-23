@@ -19,6 +19,7 @@
 
 #ifdef _KRKRSDL3_SWITCH
 #include <switch.h>
+#include <unistd.h>
 // 独立呈现线程（定义见文件后部）：SDL_AppInit 里就要启动，故前置声明
 static void StartPresentThread();
 static void StopPresentThread();
@@ -2454,8 +2455,11 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
     // 全部 SDL/GPU/音频销毁完成后，把 loader 的下一个 NRO 指回 vnrun。
     SwitchReturnToFrontend(g_switch_self_path.c_str());
     SDL_Log("[EXIT] return-to-frontend requested");
-    fprintf(stderr, "[EXIT] AppQuit done, returning from main\n");
+    // 显式清理已全部完成；用 _exit 跳过 atexit / C++ 全局析构（含大量插件静态对象，
+    // 退出阶段析构顺序难控且曾在此崩溃），直接进入 __libnx_exit -> __appExit 结束进程。
+    fprintf(stderr, "[EXIT] AppQuit done, calling _exit(0)\n");
     fflush(stderr);
+    _exit(0);
 #endif
 }
 
