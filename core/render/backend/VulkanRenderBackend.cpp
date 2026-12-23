@@ -503,6 +503,10 @@ private:
         size_t indexCapacity = 0;
         size_t indexCursor = 0;
         bool inFlight = false;
+        // 本槽已提交/录制中采样过的贴图：LINEAR 直写贴图在 CPU 覆盖映射内存前
+        // 必须等所有在飞槽都不再采样它，否则 GPU 正读中间的新旧混合像素 →
+        // 画面出现横向撕裂条带。全局 sampledImages_ 只保存当前槽的记录。
+        std::vector<VkImage> sampledImages;
     };
     MeshSlot meshSlots_[kFramesInFlight];
     int meshSlot_ = 0;
@@ -601,6 +605,23 @@ private:
     {
         return std::find(sampledImages_.begin(), sampledImages_.end(), image) != sampledImages_.end();
     }
+    // 除当前录制槽外，其他仍在飞的槽是否采样过该贴图
+    bool IsImageSampledByOtherSlots(VkImage image) const
+    {
+        for (int i = 0; i < kFramesInFlight; i++)
+        {
+            if (i == meshSlot_)
+                continue;
+            const MeshSlot& sl = meshSlots_[i];
+            if (sl.inFlight &&
+                std::find(sl.sampledImages.begin(), sl.sampledImages.end(), image) !=
+                    sl.sampledImages.end())
+                return true;
+        }
+        return false;
+    }
+    // 等所有采样过该贴图的在飞槽完成（直写映射贴图前调用）
+    void WaitImageNotSampledInFlight(VkImage image);
     bool meshInFlight_ = false;
     // 上一帧上屏采样的图像（窗口 pass 可能仍在读取）
     std::vector<VkImage> presentedImages_;
@@ -2065,8 +2086,13 @@ void VulkanRenderBackend::EnqueueTextureUpload(Texture* texture, int x, int y, i
         if (!texture->mapped)
             return;
         // 线性贴图可能正被尚未提交的绘制采样；覆盖前确认 GPU 读完。
+        // 当前槽命令缓冲里刚采样过 → 提交并等待；其他在飞槽（上帧刚提交、
+        // 尚未等完）采样过 → 等对应槽的 fence。否则 CPU memcpy 与 GPU 采样
+        // 竞争会在该贴图上出现横向撕裂（Live2D 等高频率整幅更新尤其明显）。
         if (IsImageSampled(texture->image))
             FlushMeshCommands();
+        if (IsImageSampledByOtherSlots(texture->image))
+            WaitImageNotSampledInFlight(texture->image);
         if (IsImagePresented(texture->image))
             vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, UINT64_MAX);
         for (int yy = 0; yy < height; yy++)
@@ -3198,10 +3224,29 @@ void VulkanRenderBackend::WaitMeshIdle()
         vkWaitForFences(device_, 1, &meshFence_, VK_TRUE, UINT64_MAX);
     meshInFlight_ = false;
     meshSlots_[meshSlot_].inFlight = false;
+    meshSlots_[meshSlot_].sampledImages.clear();
     writtenImages_.clear();
     sampledImages_.clear();
     meshVertexCursor_ = 0;
     meshIndexCursor_ = 0;
+}
+
+void VulkanRenderBackend::WaitImageNotSampledInFlight(VkImage image)
+{
+    for (int i = 0; i < kFramesInFlight; i++)
+    {
+        if (i == meshSlot_)
+            continue;
+        MeshSlot& sl = meshSlots_[i];
+        if (!sl.inFlight)
+            continue;
+        if (std::find(sl.sampledImages.begin(), sl.sampledImages.end(), image) ==
+            sl.sampledImages.end())
+            continue;
+        vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+        sl.inFlight = false;
+        sl.sampledImages.clear();
+    }
 }
 
 bool VulkanRenderBackend::FlushMeshCommands(bool wait, VkSemaphore signal)
@@ -3253,6 +3298,8 @@ bool VulkanRenderBackend::FlushMeshCommands(bool wait, VkSemaphore signal)
                 vkWaitForFences(device_, 1, &meshFence_, VK_TRUE, UINT64_MAX);
                 meshInFlight_ = false;
                 meshSlots_[meshSlot_].inFlight = false;
+                meshSlots_[meshSlot_].sampledImages.clear();
+                sampledImages_.clear();
                 // 提交已完成：顶点/索引缓冲内容不再被 GPU 引用，游标与
                 // WaitMeshIdle 保持一致地归零，避免帧内多次 flush 后单调膨胀。
                 meshVertexCursor_ = 0;
@@ -3321,6 +3368,7 @@ void VulkanRenderBackend::SaveMeshSlot()
     s.indexCapacity = meshIndexCapacity_;
     s.indexCursor = meshIndexCursor_;
     s.inFlight = meshInFlight_;
+    s.sampledImages = sampledImages_;
 }
 
 void VulkanRenderBackend::LoadMeshSlot(int slot)
@@ -3340,6 +3388,7 @@ void VulkanRenderBackend::LoadMeshSlot(int slot)
     meshIndexCapacity_ = s.indexCapacity;
     meshIndexCursor_ = s.indexCursor;
     meshInFlight_ = s.inFlight;
+    sampledImages_ = s.sampledImages;
     commandActive_ = false;
     passActive_ = false;
 }
@@ -3357,6 +3406,7 @@ void VulkanRenderBackend::AdvanceMeshSlot()
     // 等本槽上一次提交完成：那是 kFramesInFlight 帧前提交的，稳态下已完成，
     // 这正是"CPU 不再被上一帧 GPU 拖住"的关键。首帧/卡顿时才会真的等待。
     WaitMeshIdle();
+    meshSlots_[meshSlot_].sampledImages.clear();
     writtenImages_.clear();
     sampledImages_.clear();
     meshVertexCursor_ = 0;
