@@ -7453,9 +7453,10 @@ void tTJSNI_BaseLayer::InternalComplete(tTVPComplexRect& updateregion, tTVPDrawa
     AfterCompletion();
 }
 //---------------------------------------------------------------------------
-void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable* drawable)
+void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable* drawable, bool beforeAlreadyDone)
 {
-    BeforeCompletion();
+    if (!beforeAlreadyDone)
+        BeforeCompletion();
 
     if (Manager)
         Manager->NotifyUpdateRegionFixed();

@@ -1092,7 +1092,7 @@ private:
 
     void InternalComplete2(tTVPComplexRect& updateregion, tTVPDrawable* drawable);
     void InternalComplete(tTVPComplexRect& updateregion, tTVPDrawable* drawable);
-    void CompleteForWindow(tTVPDrawable* drawable);
+    void CompleteForWindow(tTVPDrawable* drawable, bool beforeAlreadyDone = false);
 
 public:
 private:

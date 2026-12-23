@@ -517,6 +517,11 @@ public:
     bool UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp, int width, int height);
     // CPU 合成回退前，把绑定了外部 GPU 内容源的图层同步物化回 MainImage
     void MaterializeExternalGPULayers();
+    // CPU 合成且存在外部 GPU 源（Live2D 等）：先触发 onPaint/转场推进（游戏常在
+    // onPaint 里同步驱动 Live2D 更新目标），再把最新目标物化回 MainImage，最后合成。
+    // 之前顺序是先 Materialize 后 onPaint，CPU 回退帧会固定落后一帧（点击/转场瞬间
+    // 看起来像插入了一张旧静态图）。
+    void UpdateToDrawDeviceWithExternalMaterialize();
     void NotifyUpdateRegionFixed();
 
 public:

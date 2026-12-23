@@ -602,10 +602,14 @@ void tTVPBasicDrawDevice::Update()
             if (lm->GetPrimaryLayerSize(pw, ph) && pw > 0 && ph > 0)
                 lm->AddUpdateRegion(tTVPRect(0, 0, pw, ph));
         }
-        lm->MaterializeExternalGPULayers();
     }
-    // すべての layer manager の UpdateToDrawDevice を呼ぶ
-    Manager->UpdateToDrawDevice();
+    // すべての layer manager の UpdateToDrawDevice を呼ぶ。
+    // 外部 GPU 源（Live2D）在 onPaint 里更新目标：需在 BeforeCompletion 之后再
+    // 物化回 MainImage，否则 CPU 回退帧会拿到上一帧画面。
+    if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
+        lm->UpdateToDrawDeviceWithExternalMaterialize();
+    else
+        Manager->UpdateToDrawDevice();
 }
 //---------------------------------------------------------------------------
 

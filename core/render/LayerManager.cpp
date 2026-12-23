@@ -1235,6 +1235,15 @@ bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
     return ok;
 }
 //---------------------------------------------------------------------------
+void tTVPLayerManager::UpdateToDrawDeviceWithExternalMaterialize()
+{
+    if (!Primary)
+        return;
+    Primary->BeforeCompletion();
+    MaterializeExternalGPULayers();
+    Primary->CompleteForWindow(this, true);
+}
+//---------------------------------------------------------------------------
 void tTVPLayerManager::MaterializeExternalGPULayers()
 {
     if (!Primary)
