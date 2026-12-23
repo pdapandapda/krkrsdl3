@@ -19,6 +19,8 @@
 #include <string>
 #include <unordered_map>
 
+extern bool g_vnDiagEnabled;
+
 namespace TJS
 {
 // 原生方法慢调用诊断：注册时记录类名.方法名，FuncCall 超过阈值时打印
@@ -148,6 +150,18 @@ tjs_error tTJSNativeClassMethod::FuncCall(tjs_uint32 flag,
     if (result)
         result->Clear();
     tjs_error er;
+    if (!::g_vnDiagEnabled)
+    {
+        try
+        {
+            er = Process(result, numparams, param, objthis);
+        }
+        catch (...)
+        {
+            throw;
+        }
+        return er;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     try
     {

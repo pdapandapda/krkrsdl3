@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdio>
 
+extern bool g_vnDiagEnabled;
+
 #include "LayerBitmap.h"
 #include "NativeEventQueue.h"
 #include "TVPStorage.h"
@@ -98,7 +100,7 @@ void MvPerfReport(MoviePerfStats& st, std::chrono::steady_clock::time_point now,
         player->TakeDecodePerf(&decMs, &convMs, &slotMs, &decFrames);
         player->TakeLoopPerf(&demuxMs, &audioMs, &emptySleeps, &loops);
     }
-    if (st.frames > 0)
+    if (st.frames > 0 && ::g_vnDiagEnabled)
     {
         const double nd = decFrames > 0 ? (double)decFrames : 1.0;
         std::printf("[MV] frames=%d rate=%.1f/s ivAvg=%.1fms ivMax=%.1fms lateAvg=%.1fms "

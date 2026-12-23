@@ -17,11 +17,14 @@ extern "C"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 
 #include "Platform.h"
 #include "PlatformMutex.h"
 #include "TVPMovieIO.h"
 #include "TVPMoviePixels.h"
+
+extern bool g_vnDiagEnabled;
 
 //---------------------------------------------------------------------------
 // FFmpeg 后端
@@ -53,7 +56,7 @@ void MovieTrace(const char* fmt, ...)
 // AVIO 读缓冲：原来只有 4KB，720p 一帧包体 20~40KB 要拆成多次 ReadCallback，
 // 每次走 XP3 流读取；实测解复用读单帧耗时 ~8.5ms（比 720p 解码+转换还慢）。
 // 提到 64KB 后单帧通常一次读完。
-constexpr int kIOBufferSize = 64 * 1024;
+constexpr int kIOBufferSize = 256 * 1024;
 
 //---------------------------------------------------------------------------
 // 中立类型 ↔ FFmpeg 的映射
@@ -387,7 +390,13 @@ bool tTVPMovieFFmpegDemuxer::Open(tTVPMovieIO* io)
 
     const std::string& name = io_->Name();
     const AVInputFormat* inputFormat = nullptr;
+    using Clock = std::chrono::steady_clock;
+    auto msSince = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    const auto tProbe0 = Clock::now();
     av_probe_input_buffer(avio_, &inputFormat, name.c_str(), nullptr, 0, 0);
+    const double probeMs = msSince(tProbe0);
     if (inputFormat == nullptr)
     {
         Dispose();
@@ -396,21 +405,31 @@ bool tTVPMovieFFmpegDemuxer::Open(tTVPMovieIO* io)
 
     format_->pb = avio_;
 
+    const auto tOpen0 = Clock::now();
     if (avformat_open_input(&format_, name.c_str(), inputFormat, nullptr) < 0)
     {
         Dispose();
         return false;
     }
+    const double openMs = msSince(tOpen0);
 
     if (inputFormat->name && std::strcmp(inputFormat->name, "mpegts") == 0)
         av_opt_set_int(format_, "probesize", 10000000, 0);
 
     matroska_ = inputFormat->name && std::strncmp(inputFormat->name, "matroska", 8) == 0;
 
+    const auto tInfo0 = Clock::now();
     if (avformat_find_stream_info(format_, nullptr) < 0)
     {
         Dispose();
         return false;
+    }
+    const double infoMs = msSince(tInfo0);
+    if (::g_vnDiagEnabled && probeMs + openMs + infoMs >= 50.0)
+    {
+        std::printf("[DEMUX] size=%lld probe=%.1fms open=%.1fms info=%.1fms\n",
+                    (long long)io_->Length(), probeMs, openMs, infoMs);
+        std::fflush(stdout);
     }
 
     MovieTrace("demux ok: format=%s streams=%u duration=%lld", inputFormat->name ? inputFormat->name : "?",

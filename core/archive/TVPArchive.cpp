@@ -1,5 +1,7 @@
 #include "tjsCommHead.h"
 #include "TVPArchive.h"
+#include <chrono>
+#include <cstdio>
 
 #include "TVPMsg.h"
 #include "TVPSystem.h"
@@ -7,6 +9,8 @@
 #include "TVPStorage.h"
 #include "Platform.h"
 #include "PlatformMutex.h"
+
+extern bool g_vnDiagEnabled;
 
 //---------------------------------------------------------------------------
 // tTVPArchive
@@ -61,6 +65,7 @@ void tTVPArchive::NormalizeInArchiveStorageName(ttstr& name)
 void tTVPArchive::AddToHash()
 {
     // enter all names to the hash table
+    const auto t0 = std::chrono::steady_clock::now();
     tjs_uint Count = GetCount();
     tjs_uint i;
     for (i = 0; i < Count; i++)
@@ -68,6 +73,14 @@ void tTVPArchive::AddToHash()
         ttstr name = GetName(i);
         NormalizeInArchiveStorageName(name);
         Hash.Add(name, i);
+    }
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (::g_vnDiagEnabled && ms >= 100.0)
+    {
+        std::printf("[XP3] hash %s entries=%u %.1fms\n", ArchiveName.AsStdString().c_str(),
+                    (unsigned)Count, ms);
+        std::fflush(stdout);
     }
 }
 //---------------------------------------------------------------------------

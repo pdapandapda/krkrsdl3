@@ -10,6 +10,8 @@
 //---------------------------------------------------------------------------
 #include "tjsCommHead.h"
 #include "TVPStorage.h"
+#include <chrono>
+#include <cstdio>
 
 #include "tjsUtils.h"
 #include "TVPMsg.h"
@@ -21,6 +23,8 @@
 #include "Random.h"
 #include "XP3Archive.h"
 #include "PlatformMutex.h"
+
+extern bool g_vnDiagEnabled;
 
 #define TVP_DEFAULT_ARCHIVE_CACHE_NUM 64
 #define TVP_DEFAULT_AUTOPATH_CACHE_NUM 256
@@ -820,6 +824,82 @@ static void TVPClearAutoPathCache()
     AutoPathTableInit = false;
 }
 //---------------------------------------------------------------------------
+// 把单个 auto path 指向的归档/目录条目加入 TVPAutoPathTable。
+// 全量重建与新增路径的增量更新共用，避免每次 addAutoPath 都全表重建。
+static tjs_uint TVPAddPathToAutoPathTable(const ttstr& path)
+{
+    tjs_uint count = 0;
+
+    const tjs_char* sharp_pos = TJS_strchr(path.c_str(), TVPArchiveDelimiter);
+    if (sharp_pos)
+    {
+        ttstr arcname(path, (int)(sharp_pos - path.c_str()));
+        ttstr in_arc_name(sharp_pos + 1);
+        tTVPArchive::NormalizeInArchiveStorageName(in_arc_name);
+        tjs_int in_arc_name_len = in_arc_name.GetLen();
+
+        tTVPArchive* arc;
+        try
+        {
+            arc = TVPArchiveCache.Get(arcname);
+        }
+        catch (...)
+        {
+            TVPAddLog(ttstr(TJS_N("(warning) auto path archive is not available: ")) + arcname);
+            return 0;
+        }
+
+        try
+        {
+            tjs_uint storagecount = arc->GetCount();
+            tjs_int i = arc->GetFirstIndexStartsWith(in_arc_name);
+            if (i != -1)
+            {
+                for (; i < (tjs_int)storagecount; i++)
+                {
+                    ttstr name = arc->GetName(i);
+                    if (name.StartsWith(in_arc_name))
+                    {
+                        if (!TJS_strchr(name.c_str() + in_arc_name_len, TJS_N('/')))
+                        {
+                            ttstr sname = TVPExtractStorageName(name);
+                            TVPAutoPathTable.Add(sname, path);
+                            count++;
+                        }
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+            arc->Release();
+            throw;
+        }
+        arc->Release();
+    }
+    else
+    {
+        class tLister : public iTVPStorageLister
+        {
+        public:
+            std::vector<ttstr> list;
+            void Add(const ttstr& file) { list.push_back(file); }
+        } lister;
+
+        TVPStorageMediaManager.GetListAt(path, &lister);
+        for (std::vector<ttstr>::iterator i = lister.list.begin(); i != lister.list.end(); i++)
+        {
+            TVPAutoPathTable.Add(*i, path);
+            count++;
+        }
+    }
+    return count;
+}
+//---------------------------------------------------------------------------
 void TVPAddAutoPath(const ttstr& name)
 {
     tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
@@ -833,9 +913,18 @@ void TVPAddAutoPath(const ttstr& name)
     std::vector<ttstr>::iterator i =
         std::find(TVPAutoPathList.begin(), TVPAutoPathList.end(), normalized);
     if (i == TVPAutoPathList.end())
+    {
         TVPAutoPathList.push_back(normalized);
+        if (AutoPathTableInit)
+        {
+            // 表已建好：只把新路径的条目并入（覆盖同名旧路径，保持后加优先），
+            // 不清空整表，避免 KAG 初始化时反复全量扫描上万条目。
+            TVPAddPathToAutoPathTable(normalized);
+        }
+    }
 
-    TVPClearAutoPathCache();
+    // 已解析过的 placed path 缓存可能受新路径影响，仅清这层缓存。
+    TVPAutoPathCache.Clear();
 }
 //---------------------------------------------------------------------------
 void TVPRemoveAutoPath(const ttstr& name)
@@ -873,6 +962,7 @@ static tjs_uint TVPRebuildAutoPathTable()
     TVPAutoPathTable.Clear();
 
     tjs_uint64 tick = TVPGetTickCount();
+    const auto apT0 = std::chrono::steady_clock::now();
     TVPAddLog((const tjs_char*)TVPInfoRebuildingAutoPath);
 
     tjs_uint totalcount = 0;
@@ -880,89 +970,7 @@ static tjs_uint TVPRebuildAutoPathTable()
     std::vector<ttstr>::iterator it;
     for (it = TVPAutoPathList.begin(); it != TVPAutoPathList.end(); it++)
     {
-        const ttstr& path = *it;
-        tjs_uint count = 0;
-
-        const tjs_char* sharp_pos = TJS_strchr(path.c_str(), TVPArchiveDelimiter);
-        if (sharp_pos)
-        {
-            // this storagename indicates a file in an archive
-
-            ttstr arcname(path, (int)(sharp_pos - path.c_str()));
-            ttstr in_arc_name(sharp_pos + 1);
-            tTVPArchive::NormalizeInArchiveStorageName(in_arc_name);
-            tjs_int in_arc_name_len = in_arc_name.GetLen();
-
-            tTVPArchive* arc;
-            try
-            {
-                arc = TVPArchiveCache.Get(arcname);
-            }
-            catch (...)
-            {
-                // auto path 指向的归档不存在/损坏。
-                // 这里只应跳过这一条 auto path，不能让整个启动失败。
-                TVPAddLog(ttstr(TJS_N("(warning) auto path archive is not available: ")) + arcname);
-                continue;
-            }
-
-            try
-            {
-                tjs_uint storagecount = arc->GetCount();
-
-                // get first index which the item has 'in_arc_name' as its start
-                // of the string.
-                tjs_int i = arc->GetFirstIndexStartsWith(in_arc_name);
-                if (i != -1)
-                {
-                    for (; i < (tjs_int)storagecount; i++)
-                    {
-                        ttstr name = arc->GetName(i);
-
-                        if (name.StartsWith(in_arc_name))
-                        {
-                            if (!TJS_strchr(name.c_str() + in_arc_name_len, TJS_N('/')))
-                            {
-                                ttstr sname = TVPExtractStorageName(name);
-                                TVPAutoPathTable.Add(sname, path);
-                                count++;
-                            }
-                        }
-                        else
-                        {
-                            // no need to check more;
-                            // because the list is sorted by the name.
-                            break;
-                        }
-                    }
-                }
-            }
-            catch (...)
-            {
-                arc->Release();
-                throw;
-            }
-            arc->Release();
-        }
-        else
-        {
-            // normal folder
-            class tLister : public iTVPStorageLister
-            {
-            public:
-                std::vector<ttstr> list;
-                void Add(const ttstr& file) { list.push_back(file); }
-            } lister;
-
-            TVPStorageMediaManager.GetListAt(path, &lister);
-            for (std::vector<ttstr>::iterator i = lister.list.begin(); i != lister.list.end(); i++)
-            {
-                TVPAutoPathTable.Add(*i, path);
-                count++;
-            }
-        }
-
-        totalcount += count;
+        totalcount += TVPAddPathToAutoPathTable(*it);
     }
 
     tjs_uint64 endtick = TVPGetTickCount();
@@ -973,6 +981,18 @@ static tjs_uint TVPRebuildAutoPathTable()
               TJS_N("ms)"));
 
     AutoPathTableInit = true;
+
+    {
+        const double apMs = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - apT0)
+                                .count();
+        if (::g_vnDiagEnabled && apMs >= 30.0)
+        {
+            std::printf("[AUTOPATH] rebuild files=%u entries=%u %.1fms\n",
+                        (unsigned)totalcount, (unsigned)TVPAutoPathTable.GetCount(), apMs);
+            std::fflush(stdout);
+        }
+    }
 
     return totalcount;
 }

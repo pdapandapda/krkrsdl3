@@ -45,6 +45,8 @@
 #include "Math/CubismMatrix44.hpp"
 #include "Id/CubismIdManager.hpp"
 
+extern bool g_vnDiagEnabled;
+
 #define NCB_MODULE_NAME TJS_N("krkrlive2d.dll")
 
 using namespace Live2D::Cubism::Framework;
@@ -113,6 +115,8 @@ void L2DPerfReport(std::chrono::steady_clock::time_point now)
         return;
     const double n = st.draws > 0 ? (double)st.draws : 1.0;
     const double ni = st.ivCount > 0 ? (double)st.ivCount : 1.0;
+    if (!::g_vnDiagEnabled)
+        return;
     std::printf("[L2D] draws=%d rate=%.1f/s drwAvg=%.2fms max=%.2f waitAvg=%.2f max=%.2f "
                 "postAvg=%.2f ivAvg=%.1fms ivMax=%.1fms skipDt=%d skipScript=%d pumpBusy=%d "
                 "cb=%d scriptSkip=%d cbDraw=%d scDraw=%d\n",

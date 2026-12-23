@@ -22,6 +22,9 @@
 
 #include <zlib.h>
 #include <chrono>
+#include <cstdio>
+
+extern bool g_vnDiagEnabled;
 
 //---------------------------------------------------------------------------
 // 诊断：存储读取耗时累计（供 [LOAD] 日志把"读盘"和"解码"分开）
@@ -178,6 +181,7 @@ static bool TVPIsXP3Archive(const ttstr& name)
 //---------------------------------------------------------------------------
 void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeName)
 {
+    const auto initT0 = std::chrono::steady_clock::now();
     tjs_uint64 offset = off;
 
     tjs_uint8* indexdata = NULL;
@@ -370,6 +374,17 @@ void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeNam
     delete st;
 
     TVPAddLog(TVPFormatMessage(TVPInfoDoneWithContains, ttstr(Count), ttstr(segmentcount)));
+    {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - initT0)
+                              .count();
+        if (::g_vnDiagEnabled && ms >= 100.0)
+        {
+            std::printf("[XP3] init %s entries=%u %.1fms\n",
+                        ArchiveName.AsStdString().c_str(), (unsigned)Count, ms);
+            std::fflush(stdout);
+        }
+    }
 }
 
 //---------------------------------------------------------------------------

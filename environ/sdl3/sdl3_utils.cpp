@@ -90,7 +90,10 @@ void TVPConsoleLog(const tjs_char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO, format, args);
+    // KAG 解析器每读一行脚本都会走这里；按 INFO 输出会在 perf(INFO) 构建里把
+    // 每条命令同步写到 nxlink，严重拖慢脚本解析与加载。改为 VERBOSE：
+    // debug(VERBOSE) 仍有逐行 trace，perf(INFO)/正常(WARN) 不再被日志拖慢。
+    SDL_LogMessageV(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_VERBOSE, format, args);
     va_end(args);
 }
 

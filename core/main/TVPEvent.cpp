@@ -199,6 +199,9 @@ static tTVPAtExit TVPDestroyEventQueueAtExit(TVP_ATEXIT_PRI_PREPARE, TVPDestroyE
 bool TVPEventDisabled = false;
 bool TVPEventInterrupting = false;
 
+// 诊断开关（perf/debug 构建开启；普通游玩为 false，避免慢调用计时的固定开销）
+bool g_vnDiagEnabled = false;
+
 double TVPProfProcessMs = 0.0;
 double TVPProfWatchMs = 0.0;
 double TVPProfEventMs = 0.0;
@@ -468,7 +471,7 @@ static void _TVPDeliverEventByPrio(tjs_uint prio)
         }
         {
             const double evMs = ProfNowMs() - evT0;
-            if (evMs >= 60.0)
+            if (g_vnDiagEnabled && evMs >= 60.0)
             {
                 std::fprintf(stdout, "[SLOWEV] normal prio=%d name=%s %.1fms\n", (int)prio,
                              e->GetEventName().AsStdString().c_str(), evMs);
@@ -515,7 +518,7 @@ static bool _TVPDeliverAllEvents2()
         }
         {
             const double evMs = ProfNowMs() - evT0;
-            if (evMs >= 60.0)
+            if (g_vnDiagEnabled && evMs >= 60.0)
             {
                 std::fprintf(stdout, "[SLOWEV] input type=%s tag=%d %.1fms\n", typeid(*e).name(),
                              (int)e->GetTag(), evMs);

@@ -6,8 +6,12 @@
 // 不必知道 XP3 / 物理文件 / 内存流的区别。
 //---------------------------------------------------------------------------
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace TJS
@@ -36,20 +40,15 @@ public:
     const std::string& Name() const { return name_; }
 
     // 让正在阻塞的 Read 立刻返回。解码线程退出时用。
-    void Abort() { aborted_ = true; }
-    bool Aborted() const { return aborted_; }
+    void Abort();
+    bool Aborted() const { return aborted_.load(); }
 
 private:
     TJS::tTJSBinaryStream* source_ = nullptr;
     std::string name_;
     int64_t length_ = 0;
-    volatile bool aborted_ = false;
-    // 小体积影片整段缓存进内存：循环片段（几 MB、每几秒回卷一次）原来每次
-    // read/seek 都在 SD 卡/XP3 上走，解复用单帧要 ~8.5ms；缓存后纯内存读写，
-    // 回卷也不再产生 I/O 卡顿。超过上限的大文件仍走流式读取。
-    std::vector<uint8_t> cache_;
-    int64_t cachePos_ = 0;
-    bool cached_ = false;
+    std::atomic<bool> aborted_{false};
+    std::mutex mtx_;
 };
 
 } // namespace krkrsdl3

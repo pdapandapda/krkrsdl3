@@ -64,6 +64,8 @@ static void StopPresentThread();
 #endif
 
 
+extern bool g_vnDiagEnabled;
+
 static SDL_Window* tvp_window;
 static SDL_Renderer* tvp_renderer = NULL;
 static SDL_GLContext tvp_glContext = NULL;
@@ -594,6 +596,10 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
             cfg.renderer.c_str(), (int)g_showFpsOverlay, (int)g_perfLogEnabled, (int)cfg.logfile,
             cfg.last_target.c_str());
 #endif
+    {
+        const char* vnd = std::getenv("VN_DEBUG");
+        g_vnDiagEnabled = g_perfLogEnabled || (vnd && *vnd && std::atoi(vnd) != 0);
+    }
 
     // 先把参数原样打出来：不同加载器（hbmenu / Sphaira / kaiHEN）传给 NRO 的
     // argv 并不一样，有的会把 NRO 自身路径当成 argv[1] 塞进来。
