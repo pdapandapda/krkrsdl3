@@ -50,7 +50,10 @@ void MovieTrace(const char* fmt, ...)
     va_end(args);
 }
 
-constexpr int kIOBufferSize = 4096;
+// AVIO 读缓冲：原来只有 4KB，720p 一帧包体 20~40KB 要拆成多次 ReadCallback，
+// 每次走 XP3 流读取；实测解复用读单帧耗时 ~8.5ms（比 720p 解码+转换还慢）。
+// 提到 64KB 后单帧通常一次读完。
+constexpr int kIOBufferSize = 64 * 1024;
 
 //---------------------------------------------------------------------------
 // 中立类型 ↔ FFmpeg 的映射

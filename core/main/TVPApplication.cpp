@@ -1,4 +1,5 @@
 #include "tjsCommHead.h"
+#include <chrono>
 
 #include <algorithm>
 #include <string>
@@ -132,9 +133,21 @@ bool tTVPApplication::Run()
     {
         if (TVPTerminated)
             return false;
-        ProcessMessages();
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            ProcessMessages();
+            TVPProfProcessMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
+        }
         if (TVPSystemControl)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
             TVPSystemControl->SystemWatchTimerTimer();
+            TVPProfWatchMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
+        }
     }
     catch (const EAbort&)
     {

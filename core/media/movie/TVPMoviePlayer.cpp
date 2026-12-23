@@ -3,7 +3,9 @@
 #include "TVPMoviePlayer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 
 #include "Platform.h" // TVPGetTickCount
 #include "TVPMovieBackend.h"
@@ -44,7 +46,7 @@ constexpr tjs_uint64 kNoFrameTimeoutMs = 5000;
 
 // 允许画面落后时钟多少毫秒。这个窗口内的迟到帧按顺序放（60Hz 下每帧本来
 // 就占两拍，追得回来），超过就跳到最新帧重新对齐，免得一路拖下去。
-constexpr double kMaxLagMs = 250.0;
+constexpr double kMaxLagMs = 60.0;
 
 // 播完之后最多再等多久让声卡把尾巴放完。等太久会把游戏卡在「影片结束了
 // 但场景还没切」的状态，一声尾音不值这个价。
@@ -55,6 +57,23 @@ constexpr tjs_uint64 kEndAudioWaitMs = 1000;
 double ClampPosition(double value)
 {
     return value < 0.0 ? 0.0 : value;
+}
+
+// 解码线程耗时统计（诊断用）：原子累加，主线程读取清零
+std::atomic<uint64_t> g_decDecodeNs{0};
+std::atomic<uint64_t> g_decConvertNs{0};
+std::atomic<uint64_t> g_decWaitNs{0};
+std::atomic<int> g_decFrames{0};
+std::atomic<uint64_t> g_loopDemuxNs{0};
+std::atomic<uint64_t> g_loopAudioNs{0};
+std::atomic<int> g_loopEmptySleeps{0};
+std::atomic<int> g_loopCount{0};
+
+inline uint64_t DecNowNs()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 } // namespace
@@ -540,6 +559,9 @@ bool tTVPMoviePlayer::Advance()
             front_.width = pending_.front().width;
             front_.height = pending_.front().height;
             front_.pts = pending_.front().pts;
+            // 换出来的旧前台缓冲（现位于 pending_.front().rgba）放回池里复用
+            if (!pending_.front().rgba.empty() && recycled_.size() < 6)
+                recycled_.push_back(std::move(pending_.front().rgba));
             pending_.pop_front();
             frontValid_ = true;
             advanced = true;
@@ -572,6 +594,45 @@ bool tTVPMoviePlayer::HasFrontFrame() const
 {
     tTJSUniqueLock lock(pictureLock_);
     return frontValid_ && !front_.rgba.empty();
+}
+
+void tTVPMoviePlayer::TakeDecodePerf(double* decodeMs, double* convertMs, double* waitMs,
+                                     int* frames)
+{
+    const double toMs = 1.0 / 1e6;
+    if (decodeMs)
+        *decodeMs = (double)g_decDecodeNs.exchange(0, std::memory_order_relaxed) * toMs;
+    if (convertMs)
+        *convertMs = (double)g_decConvertNs.exchange(0, std::memory_order_relaxed) * toMs;
+    if (waitMs)
+        *waitMs = (double)g_decWaitNs.exchange(0, std::memory_order_relaxed) * toMs;
+    if (frames)
+        *frames = g_decFrames.exchange(0, std::memory_order_relaxed);
+}
+
+void tTVPMoviePlayer::TakeLoopPerf(double* demuxMs, double* audioMs, int* emptySleeps, int* loops)
+{
+    const double toMs = 1.0 / 1e6;
+    if (demuxMs)
+        *demuxMs = (double)g_loopDemuxNs.exchange(0, std::memory_order_relaxed) * toMs;
+    if (audioMs)
+        *audioMs = (double)g_loopAudioNs.exchange(0, std::memory_order_relaxed) * toMs;
+    if (emptySleeps)
+        *emptySleeps = g_loopEmptySleeps.exchange(0, std::memory_order_relaxed);
+    if (loops)
+        *loops = g_loopCount.exchange(0, std::memory_order_relaxed);
+}
+
+double tTVPMoviePlayer::FrontPts() const
+{
+    tTJSUniqueLock lock(pictureLock_);
+    return frontValid_ ? front_.pts : 0.0;
+}
+
+int tTVPMoviePlayer::PendingCount() const
+{
+    tTJSUniqueLock lock(pictureLock_);
+    return (int)pending_.size();
 }
 
 bool tTVPMoviePlayer::TakeFrameFlag()
@@ -624,10 +685,17 @@ void tTVPMoviePlayer::DecodeLoop()
         }
 
         // 音频按声卡的空位节奏逐包解码；积压满了就只停音频，不停视频。
-        PumpAudioDecoder();
+        {
+            const uint64_t ta0 = DecNowNs();
+            PumpAudioDecoder();
+            g_loopAudioNs.fetch_add(DecNowNs() - ta0, std::memory_order_relaxed);
+        }
 
         tTVPMoviePacket packet;
-        if (!demuxer_->Read(packet))
+        const uint64_t td0 = DecNowNs();
+        const bool readOk = demuxer_->Read(packet);
+        g_loopDemuxNs.fetch_add(DecNowNs() - td0, std::memory_order_relaxed);
+        if (!readOk)
         {
             if (demuxer_->Aborted() || GetTerminated())
                 break;
@@ -639,12 +707,14 @@ void tTVPMoviePlayer::DecodeLoop()
                     Sleep(kIdleSleepMs);
                 continue;
             }
+            g_loopCount.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
 
         if (packet.Empty())
         {
             // 非阻塞读暂时没数据，稍后再试。
+            g_loopEmptySleeps.fetch_add(1, std::memory_order_relaxed);
             Sleep(kIdleSleepMs);
             continue;
         }
@@ -652,26 +722,50 @@ void tTVPMoviePlayer::DecodeLoop()
         if (packet.stream == videoStreamId_ && videoDecoder_)
             FeedVideo(packet);
         else if (packet.stream == audioStreamId_ && audioDecoder_)
+        {
+            const uint64_t ta0 = DecNowNs();
             QueueAudioPacket(packet);
+            g_loopAudioNs.fetch_add(DecNowNs() - ta0, std::memory_order_relaxed);
+        }
     }
 }
 
 void tTVPMoviePlayer::FeedVideo(const tTVPMoviePacket& packet)
 {
-    if (!videoDecoder_->Feed(packet))
+    uint64_t t0 = DecNowNs();
+    bool fed = videoDecoder_->Feed(packet);
+    g_decDecodeNs.fetch_add(DecNowNs() - t0, std::memory_order_relaxed);
+    if (!fed)
     {
         // 解码器输入满：先把已有帧取空，再重试一次。
         tTVPMovieFrame frame;
-        while (!GetTerminated() && videoDecoder_->Receive(frame))
+        while (!GetTerminated())
+        {
+            t0 = DecNowNs();
+            const bool got = videoDecoder_->Receive(frame);
+            g_decDecodeNs.fetch_add(DecNowNs() - t0, std::memory_order_relaxed);
+            if (!got)
+                break;
             PushPicture(frame);
+        }
 
-        if (!videoDecoder_->Feed(packet))
+        t0 = DecNowNs();
+        fed = videoDecoder_->Feed(packet);
+        g_decDecodeNs.fetch_add(DecNowNs() - t0, std::memory_order_relaxed);
+        if (!fed)
             return;
     }
 
     tTVPMovieFrame frame;
-    while (!GetTerminated() && videoDecoder_->Receive(frame))
+    while (!GetTerminated())
+    {
+        t0 = DecNowNs();
+        const bool got = videoDecoder_->Receive(frame);
+        g_decDecodeNs.fetch_add(DecNowNs() - t0, std::memory_order_relaxed);
+        if (!got)
+            break;
         PushPicture(frame);
+    }
 }
 
 void tTVPMoviePlayer::PushPicture(tTVPMovieFrame& frame)
@@ -682,6 +776,8 @@ void tTVPMoviePlayer::PushPicture(tTVPMovieFrame& frame)
         return;
 
     // 等到帧环有空位或收到定位/退出请求。
+    uint64_t tw = DecNowNs();
+    std::vector<uint8_t> buf;
     {
         tTJSUniqueLock lock(pictureLock_);
         while (!GetTerminated() && pending_.size() >= kMaxPendingPictures &&
@@ -689,7 +785,13 @@ void tTVPMoviePlayer::PushPicture(tTVPMovieFrame& frame)
         {
             pictureCond_.WaitFor(pictureLock_, 10);
         }
+        if (!recycled_.empty())
+        {
+            buf = std::move(recycled_.back());
+            recycled_.pop_back();
+        }
     }
+    g_decWaitNs.fetch_add(DecNowNs() - tw, std::memory_order_relaxed);
 
     if (GetTerminated() || pendingSeek_.load() != TVPMovieNoTime)
         return;
@@ -698,10 +800,17 @@ void tTVPMoviePlayer::PushPicture(tTVPMovieFrame& frame)
     picture.width = frame.width;
     picture.height = frame.height;
     picture.pts = frame.pts;
-    picture.rgba.resize(size_t(frame.width) * size_t(frame.height) * 4);
+    const size_t needBytes = size_t(frame.width) * size_t(frame.height) * 4;
+    if (buf.size() != needBytes)
+        buf.resize(needBytes);
 
-    if (!TVPConvertFrameToRGBA(frame, picture.rgba.data(), frame.width * 4))
+    const uint64_t tc = DecNowNs();
+    const bool converted = TVPConvertFrameToRGBA(frame, buf.data(), frame.width * 4);
+    g_decConvertNs.fetch_add(DecNowNs() - tc, std::memory_order_relaxed);
+    if (!converted)
         return;
+    picture.rgba = std::move(buf);
+    g_decFrames.fetch_add(1, std::memory_order_relaxed);
 
     // 首帧决定实际显示尺寸与宽高比。
     if (codedWidth_ <= 0 || codedHeight_ <= 0)
@@ -1094,6 +1203,11 @@ void tTVPMoviePlayer::PerformSeek(double positionMs, bool flushAudio)
 
     {
         tTJSUniqueLock lock(pictureLock_);
+        for (auto& pic : pending_)
+        {
+            if (!pic.rgba.empty() && recycled_.size() < 6)
+                recycled_.push_back(std::move(pic.rgba));
+        }
         pending_.clear();
         frontValid_ = false;
         pictureCond_.notify_all();

@@ -3,6 +3,8 @@
 #include "TVPMoviePresenter.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 
 #include "LayerBitmap.h"
 #include "NativeEventQueue.h"
@@ -18,6 +20,107 @@ namespace
 
 // 音量/平衡在 iTVPVideoOverlay 里用 0..100000 的整数表示。
 constexpr float kAudioScale = 100000.0f;
+
+// ---------------------------------------------------------------------------
+// 视频帧率/耗时诊断（[MV] 行，每 ~60 帧或 1.2s 输出一次；stdout → nxlink）
+//   ivAvg/ivMax : 相邻新帧到达间隔（应贴近 16.7ms，抖动大即掉帧/卡顿来源）
+//   lateAvg/Max : 帧比时钟晚到多久（Advance 取帧时 now - pts）
+//   cbAvg/Max   : 主线程把帧写进图层并通知（同步回调）的耗时
+//   dec/conv/slot: 解码线程每帧耗时分解（解码 / YUV→RGBA 转换 / 等帧环空位）
+// 每个 presenter 独立统计（kag.movies 可能有多个实例并发回调）。
+// ---------------------------------------------------------------------------
+struct MoviePerfStats
+{
+    std::chrono::steady_clock::time_point winStart {};
+    std::chrono::steady_clock::time_point lastFrame {};
+    int frames = 0, cbs = 0;
+    double ivSum = 0, ivMax = 0;
+    int ivCount = 0;
+    double lateSum = 0, lateMax = 0;
+    double cbSum = 0, cbMax = 0;
+    double advSum = 0, advMax = 0;
+    double qSum = 0;
+    int qMax = 0;
+};
+struct MovieStatsSlot
+{
+    const void* owner = nullptr;
+    MoviePerfStats st;
+};
+MovieStatsSlot g_mvSlots[4];
+
+MoviePerfStats& MvStatsFor(const void* owner)
+{
+    for (auto& slot : g_mvSlots)
+    {
+        if (slot.owner == owner)
+            return slot.st;
+    }
+    for (auto& slot : g_mvSlots)
+    {
+        if (slot.owner == nullptr)
+        {
+            slot.owner = owner;
+            slot.st = MoviePerfStats {};
+            return slot.st;
+        }
+    }
+    // 槽位用尽（正常不会）：用第一个
+    return g_mvSlots[0].st;
+}
+
+inline double MvMillis(std::chrono::steady_clock::time_point a,
+                       std::chrono::steady_clock::time_point b)
+{
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+void MvPerfReport(MoviePerfStats& st, std::chrono::steady_clock::time_point now,
+                  tTVPMoviePlayer* player)
+{
+    if (st.winStart.time_since_epoch().count() == 0)
+    {
+        st.winStart = now;
+        return;
+    }
+    const double wall = std::chrono::duration<double>(now - st.winStart).count();
+    if (wall < 1.2 && st.frames < 60)
+        return;
+    const double n = st.frames > 0 ? (double)st.frames : 1.0;
+    const double ni = st.ivCount > 0 ? (double)st.ivCount : 1.0;
+    const double nc = st.cbs > 0 ? (double)st.cbs : 1.0;
+    double decMs = 0, convMs = 0, slotMs = 0;
+    int decFrames = 0;
+    double demuxMs = 0, audioMs = 0;
+    int emptySleeps = 0, loops = 0;
+    if (player)
+    {
+        player->TakeDecodePerf(&decMs, &convMs, &slotMs, &decFrames);
+        player->TakeLoopPerf(&demuxMs, &audioMs, &emptySleeps, &loops);
+    }
+    if (st.frames > 0)
+    {
+        const double nd = decFrames > 0 ? (double)decFrames : 1.0;
+        std::printf("[MV] frames=%d rate=%.1f/s ivAvg=%.1fms ivMax=%.1fms lateAvg=%.1fms "
+                    "lateMax=%.1fms cbAvg=%.2fms cbMax=%.2fms dec=%.2f conv=%.2f slot=%.2fms "
+                    "dmx=%.2f aud=%.2f idle=%d lp=%d qAvg=%.1f qMax=%d iters=%d\n",
+                    st.frames, wall > 0.001 ? st.frames / wall : 0.0,
+                    st.ivSum / ni, st.ivMax, st.lateSum / n, st.lateMax,
+                    st.cbSum / nc, st.cbMax, decMs / nd, convMs / nd, slotMs / nd,
+                    demuxMs / nd, audioMs / nd, emptySleeps, loops,
+                    st.qSum / n, st.qMax, st.cbs);
+        std::fflush(stdout);
+    }
+    st.winStart = now;
+    st.frames = st.cbs = 0;
+    st.ivSum = st.ivMax = 0;
+    st.ivCount = 0;
+    st.lateSum = st.lateMax = 0;
+    st.cbSum = st.cbMax = 0;
+    st.advSum = st.advMax = 0;
+    st.qSum = 0;
+    st.qMax = 0;
+}
 
 } // namespace
 
@@ -88,6 +191,8 @@ void tTVPMoviePresenter::OnContinuousCallback(tjs_uint64 tick)
     if (!opened_ && !player_->Finished())
         return;
 
+    ++MvStatsFor(this).cbs;
+
     if (mode_ == tMode::Layer)
         TickLayer();
     else
@@ -122,8 +227,52 @@ void tTVPMoviePresenter::ApplyVisibility()
 void tTVPMoviePresenter::TickLayer()
 {
     // 图层由调用方按需取帧，这里只负责通知「有新帧了」。
-    if (player_->Advance())
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool advanced = player_->Advance();
+    const auto t1 = std::chrono::steady_clock::now();
+    MoviePerfStats& st = MvStatsFor(this);
+    if (advanced)
+    {
+        if (st.winStart.time_since_epoch().count() == 0)
+            st.winStart = t1;
+        if (st.lastFrame.time_since_epoch().count() != 0)
+        {
+            const double iv = MvMillis(st.lastFrame, t1);
+            st.ivSum += iv;
+            if (iv > st.ivMax)
+                st.ivMax = iv;
+            ++st.ivCount;
+        }
+        st.lastFrame = t1;
+        const double late = player_->Position() - player_->FrontPts();
+        if (late >= 0.0)
+        {
+            st.lateSum += late;
+            if (late > st.lateMax)
+                st.lateMax = late;
+        }
+        const int q = player_->PendingCount();
+        st.qSum += q;
+        if (q > st.qMax)
+            st.qMax = q;
+        const double adv = MvMillis(t0, t1);
+        st.advSum += adv;
+        if (adv > st.advMax)
+            st.advMax = adv;
+
         PostEvent(false);
+        const auto t2 = std::chrono::steady_clock::now();
+        const double cb = MvMillis(t1, t2);
+        st.cbSum += cb;
+        if (cb > st.cbMax)
+            st.cbMax = cb;
+        ++st.frames;
+        MvPerfReport(st, t2, player_);
+    }
+    else
+    {
+        MvPerfReport(st, t1, player_);
+    }
 }
 
 void tTVPMoviePresenter::UploadSprite()

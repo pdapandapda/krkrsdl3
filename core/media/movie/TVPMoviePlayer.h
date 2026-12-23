@@ -91,6 +91,13 @@ public:
     // 前台是否有可用帧。定位/重开之后、新帧解出来之前为 false ——
     // 调用方据此决定要不要把画面藏起来（否则会闪现上一次的残留）。
     bool HasFrontFrame() const;
+    // 诊断：前台帧时间戳(ms) 与待播队列长度
+    double FrontPts() const;
+    int PendingCount() const;
+    // 诊断：解码线程耗时分解（ms/帧：解码、像素转换、等帧环空位；读取后清零）
+    void TakeDecodePerf(double* decodeMs, double* convertMs, double* waitMs, int* frames);
+    // 诊断：解码循环其余耗时（解复用读、音频处理、空读休眠次数、循环次数；读取后清零）
+    void TakeLoopPerf(double* demuxMs, double* audioMs, int* emptySleeps, int* loops);
     // 期间有新帧产生（用于 layer 模式的 EC_UPDATE 通知）。
     bool TakeFrameFlag();
 
@@ -192,6 +199,8 @@ private:
     bool frontValid_ = false;
     std::atomic<bool> newFrameFlag_{false};
     int dropped_ = 0; // 统计用：被丢弃的过期帧数
+    // 回收的 RGBA 帧缓冲：避免每帧重新分配+清零 3.6MB
+    std::vector<std::vector<uint8_t>> recycled_;
 
     // -- 时钟 --------------------------------------------------------------
     mutable tTJSCriticalSection clockLock_;

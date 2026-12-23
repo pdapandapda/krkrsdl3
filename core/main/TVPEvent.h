@@ -259,6 +259,12 @@ extern void TVPRemoveContinuousHandler(tTJSVariantClosure clo);
 // remove callback function added by TVPAddIdleHandler
 
 extern bool TVPProcessContinuousHandlerEventFlag;
+// 主线程耗时分解诊断（[perf] 用；每次读取后由宿主清零）
+extern double TVPProfProcessMs;      // ProcessMessages（KAG 定时器/脚本）
+extern double TVPProfWatchMs;        // SystemWatchTimerTimer（事件投递）
+extern double TVPProfEventMs;        // 队列事件 + idle 事件
+extern double TVPProfContinuousMs;   // 连续事件（电影/Live2D 驱动）
+extern double TVPProfWindowUpdateMs; // 窗口刷新（合成/呈现通知）
 //---------------------------------------------------------------------------
 
 /*[*/

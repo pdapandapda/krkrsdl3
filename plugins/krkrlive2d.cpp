@@ -74,6 +74,110 @@ extern int Live2DTryPumpPreviousReadback(void *layerObj);
 extern bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, void *layerObj);
 extern void Live2DFlushPendingReadback();
 
+// ---------------------------------------------------------------------------
+// Live2D 帧率/耗时诊断（[L2D] 行，每 ~60 帧或 1.5s 输出一次；stderr → nxlink）
+// ---------------------------------------------------------------------------
+namespace
+{
+struct L2DPerfStats
+{
+    std::chrono::steady_clock::time_point winStart {};
+    std::chrono::steady_clock::time_point lastDraw {};
+    int draws = 0, cbDraws = 0, scriptDraws = 0;
+    int skipDt = 0, skipScript = 0, pumpBusy = 0, cbCalls = 0, scriptSkip = 0;
+    double drawSum = 0, drawMax = 0;
+    double waitSum = 0, waitMax = 0;
+    double postSum = 0, postMax = 0;
+    double ivSum = 0, ivMax = 0;
+    int ivCount = 0;
+};
+L2DPerfStats g_l2dPerf;
+bool g_l2dInScriptRender = false;
+
+inline double L2DMillis(std::chrono::steady_clock::time_point a,
+                        std::chrono::steady_clock::time_point b)
+{
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+void L2DPerfReport(std::chrono::steady_clock::time_point now)
+{
+    L2DPerfStats &st = g_l2dPerf;
+    if (st.winStart.time_since_epoch().count() == 0)
+    {
+        st.winStart = now;
+        return;
+    }
+    const double wall = std::chrono::duration<double>(now - st.winStart).count();
+    if (wall < 1.2 && st.draws < 60)
+        return;
+    const double n = st.draws > 0 ? (double)st.draws : 1.0;
+    const double ni = st.ivCount > 0 ? (double)st.ivCount : 1.0;
+    std::printf("[L2D] draws=%d rate=%.1f/s drwAvg=%.2fms max=%.2f waitAvg=%.2f max=%.2f "
+                "postAvg=%.2f ivAvg=%.1fms ivMax=%.1fms skipDt=%d skipScript=%d pumpBusy=%d "
+                "cb=%d scriptSkip=%d cbDraw=%d scDraw=%d\n",
+                st.draws, wall > 0.001 ? st.draws / wall : 0.0,
+                st.drawSum / n, st.drawMax, st.waitSum / n, st.waitMax,
+                st.postSum / n, st.ivSum / ni, st.ivMax,
+                st.skipDt, st.skipScript, st.pumpBusy, st.cbCalls, st.scriptSkip,
+                st.cbDraws, st.scriptDraws);
+    std::fflush(stdout);
+    st.winStart = now;
+    st.draws = st.cbDraws = st.scriptDraws = 0;
+    st.skipDt = st.skipScript = st.pumpBusy = st.cbCalls = st.scriptSkip = 0;
+    st.drawSum = st.drawMax = st.waitSum = st.waitMax = 0;
+    st.postSum = st.postMax = 0;
+    st.ivSum = st.ivMax = 0;
+    st.ivCount = 0;
+}
+
+void L2DPerfOnDraw(std::chrono::steady_clock::time_point tStart,
+                   std::chrono::steady_clock::time_point tEnd,
+                   double waitMs, double postMs)
+{
+    L2DPerfStats &st = g_l2dPerf;
+    if (st.winStart.time_since_epoch().count() == 0)
+        st.winStart = tStart;
+    if (st.lastDraw.time_since_epoch().count() != 0)
+    {
+        const double iv = L2DMillis(st.lastDraw, tStart);
+        st.ivSum += iv;
+        if (iv > st.ivMax)
+            st.ivMax = iv;
+        ++st.ivCount;
+    }
+    st.lastDraw = tStart;
+    const double d = L2DMillis(tStart, tEnd);
+    st.drawSum += d;
+    if (d > st.drawMax)
+        st.drawMax = d;
+    st.waitSum += waitMs;
+    if (waitMs > st.waitMax)
+        st.waitMax = waitMs;
+    if (postMs >= 0.0)
+    {
+        st.postSum += postMs;
+        if (postMs > st.postMax)
+            st.postMax = postMs;
+    }
+    ++st.draws;
+    if (g_l2dInScriptRender)
+        ++st.scriptDraws;
+    else
+        ++st.cbDraws;
+    L2DPerfReport(tEnd);
+}
+void L2DPerfPost(double postMs)
+{
+    if (postMs >= 0.0)
+    {
+        g_l2dPerf.postSum += postMs;
+        if (postMs > g_l2dPerf.postMax)
+            g_l2dPerf.postMax = postMs;
+    }
+}
+} // namespace
+
 class CubismLive2DModel; // forward
 static std::vector<CubismLive2DModel*> g_activeModels;
 static void EnsureContinuousHook(); // forward
@@ -506,17 +610,28 @@ public:
 
     bool ContinuousUpdate(GLint savedFBO, const GLint savedVP[4]) {
         if (!loaded_ || !GetModel()) return false;
+        const auto tStart = std::chrono::steady_clock::now();
         // 非阻塞取回上一帧读回：后台仍在读回时直接跳过本帧渲染/新任务，
         // 主线程不再等待 8MB glReadPixels（此前约 15ms 阻塞主导帧间隔）。
         const int pump = Live2DTryPumpPreviousReadback(KrkrGLES_GetRegisteredLayer());
-        if (pump == 1)
+        if (pump == 1) {
+            ++g_l2dPerf.pumpBusy;
             return false;
+        }
 
         auto now = std::chrono::steady_clock::now();
         float dt = 0.016f;
         if (lastUpdateTime_.time_since_epoch().count() > 0) {
             dt = std::chrono::duration<float>(now - lastUpdateTime_).count();
-            if (dt < 0.002f) return false;
+            // 帧率上限：逻辑循环 ~1kHz，原来 2ms 下限意味着最高 500fps 地重复
+            // Cubism 更新 + 全屏 GL 绘制 + GPU 同步，既浪费 CPU/GPU 又让帧间隔抖动。
+            // 按 60Hz 显示对齐到 ~15ms 最小间隔（上限 ~66fps）。
+            constexpr float kMinFrameInterval = 0.015f;
+            if (dt < kMinFrameInterval) {
+                if (g_l2dInScriptRender) ++g_l2dPerf.skipScript;
+                else ++g_l2dPerf.skipDt;
+                return false;
+            }
             if (dt > 0.1f) dt = 0.1f;
         }
         lastUpdateTime_ = now;
@@ -538,7 +653,9 @@ public:
         if (canvasH <= 0) canvasH = 1080;
         EnsureInternalFBO(canvasW, canvasH);
         // 外部共享纹理即将被 GL 写入：先等待后端此前对该纹理的合成采样完成
+        const auto tWait0 = std::chrono::steady_clock::now();
         Live2DWaitExternalTextureIdle();
+        const double waitMs = L2DMillis(tWait0, std::chrono::steady_clock::now());
 
         glBindFramebuffer(GL_FRAMEBUFFER, internalFbo_);
         glViewport(0, 0, fboW_, fboH_);
@@ -557,6 +674,7 @@ public:
 
         glBindFramebuffer(GL_FRAMEBUFFER, savedFBO);
         glViewport(savedVP[0], savedVP[1], savedVP[2], savedVP[3]);
+        L2DPerfOnDraw(tStart, std::chrono::steady_clock::now(), waitMs, -1.0);
         return true;
     }
 
@@ -1265,21 +1383,25 @@ public:
         glGetIntegerv(GL_VIEWPORT, savedVP);
 
         const auto now = std::chrono::steady_clock::now();
+        ++g_l2dPerf.cbCalls;
         for (auto *m : g_activeModels) {
             if (m && m->IsLoaded()) {
                 anyActive = true;
                 // 脚本每帧通过 drawAffine -> model.render() 驱动时，连续回调不再重复渲染/拷贝。
-                if (m->IsScriptDrivenActive(now)) continue;
+                if (m->IsScriptDrivenActive(now)) { ++g_l2dPerf.scriptSkip; continue; }
                 if (m->ContinuousUpdate(savedFBO, savedVP)) {
                     if (layer && g_live2dRenderTarget.fbo) {
+                        const auto tp0 = std::chrono::steady_clock::now();
                         Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
                                                 g_live2dRenderTarget.tex,
                                                 g_live2dRenderTarget.width,
                                                 g_live2dRenderTarget.height, layer);
+                        L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
                     }
                 }
             }
         }
+        L2DPerfReport(std::chrono::steady_clock::now());
         if (anyActive && !layer && TVPGetWindowCount() > 0) {
             TVPWindow *win = TVPGetWindowListAt(0);
             if (win) TVPPostWindowUpdate(win);
@@ -1466,14 +1588,19 @@ public:
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
             GLint savedVP[4];
             glGetIntegerv(GL_VIEWPORT, savedVP);
+            g_l2dInScriptRender = true;
             const bool drew = s->cubismModel_->UpdateAndDraw(savedFBO, savedVP);
+            g_l2dInScriptRender = false;
             iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
             if (drew && layer && g_live2dRenderTarget.fbo) {
+                const auto tp0 = std::chrono::steady_clock::now();
                 Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
                                         g_live2dRenderTarget.tex,
                                         g_live2dRenderTarget.width,
                                         g_live2dRenderTarget.height, layer);
+                L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
             }
+            L2DPerfReport(std::chrono::steady_clock::now());
         }
         if (s) s->progress_ = 1.0;
         if (r) *r = true;

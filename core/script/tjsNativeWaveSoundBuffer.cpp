@@ -1732,12 +1732,12 @@ void tTJSNI_WaveSoundBuffer::StartPlay()
         ResetFilterChain();
 
         // fill sound buffer with some first samples
+        // 原来同步预解 4 个单元（约 500ms 音频）再开始播放，Switch 上每次
+        // play 要花 10~30ms 解码并卡住主线程；现在只解 1 个单元（~125ms）
+        // 保证起播不断音，其余由解码线程/播放线程异步补齐。
         BufferPlaying = true;
         FillL2Buffer(true, false);
         FillBuffer(true, false);
-        FillBuffer(false, false);
-        FillBuffer(false, false);
-        FillBuffer(false, false);
 
         // start playing
         if (!Paused)

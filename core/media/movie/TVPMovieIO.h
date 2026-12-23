@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace TJS
 {
@@ -43,6 +44,12 @@ private:
     std::string name_;
     int64_t length_ = 0;
     volatile bool aborted_ = false;
+    // 小体积影片整段缓存进内存：循环片段（几 MB、每几秒回卷一次）原来每次
+    // read/seek 都在 SD 卡/XP3 上走，解复用单帧要 ~8.5ms；缓存后纯内存读写，
+    // 回卷也不再产生 I/O 卡顿。超过上限的大文件仍走流式读取。
+    std::vector<uint8_t> cache_;
+    int64_t cachePos_ = 0;
+    bool cached_ = false;
 };
 
 } // namespace krkrsdl3

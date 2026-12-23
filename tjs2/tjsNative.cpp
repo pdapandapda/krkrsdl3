@@ -14,9 +14,23 @@
 #include "tjsError.h"
 #include "tjsGlobalStringMap.h"
 #include "tjsDebug.h"
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
 
 namespace TJS
 {
+// 原生方法慢调用诊断：注册时记录类名.方法名，FuncCall 超过阈值时打印
+static std::unordered_map<const void*, std::string> g_nativeMethodNames;
+static void TJSNoteNativeName(iTJSDispatch2* dsp, const tjs_char* cls, const tjs_char* name)
+{
+    if (!dsp)
+        return;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s.%s", cls ? cls : "?", name ? name : "?");
+    g_nativeMethodNames[(const void*)dsp] = buf;
+}
 //---------------------------------------------------------------------------
 static std::vector<ttstr> NativeClassNames;
 static bool _tjsForceShutdown = false;
@@ -134,6 +148,7 @@ tjs_error tTJSNativeClassMethod::FuncCall(tjs_uint32 flag,
     if (result)
         result->Clear();
     tjs_error er;
+    const auto t0 = std::chrono::steady_clock::now();
     try
     {
         er = Process(result, numparams, param, objthis);
@@ -141,6 +156,16 @@ tjs_error tTJSNativeClassMethod::FuncCall(tjs_uint32 flag,
     catch (...)
     {
         throw;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    if (ms >= 60.0)
+    {
+        auto it = g_nativeMethodNames.find((const void*)this);
+        const char* nm = it != g_nativeMethodNames.end() ? it->second.c_str() : "?";
+        std::fprintf(stdout, "[SLOWNAT] %s %.1fms\n", nm, ms);
+        std::fflush(stdout);
     }
     return er;
 }
@@ -307,6 +332,7 @@ void tTJSNativeClass::RegisterNCM(const tjs_char* name,
 {
     // map name via Global String Map
     ttstr tname = TJSMapGlobalStringMap(ttstr(name));
+    TJSNoteNativeName(dsp, classname, name);
 
     // set object type for debugging
     if (TJSObjectHashMapEnabled())

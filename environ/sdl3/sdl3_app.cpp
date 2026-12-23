@@ -36,6 +36,7 @@ static void StopPresentThread();
 #include "TVPSettings.h"
 #include "TVPSystem.h"
 #include "TVPCompositor.h"
+#include "TVPEvent.h"
 #include "TVPDebug.h"
 #include "switch_launcher.h"
 #include "switch_config.h"
@@ -2285,12 +2286,21 @@ SDL_AppResult SDL_AppIterate(void* appstate)
             int fType = -1, fOpa = -1, fImg = -1, fChild = -1, fPremul = -1;
             krkrsdl3::TVPGetDrawPathCounts(&gpuFrames, &cpuFrames);
             krkrsdl3::TVPGetGpuLayerFailInfo(&failLine, &fType, &fOpa, &fImg, &fChild, &fPremul);
+            const double pmMs = TVPProfProcessMs / n;
+            const double swtMs = TVPProfWatchMs / n;
+            const double evMs = TVPProfEventMs / n;
+            const double contMs = TVPProfContinuousMs / n;
+            const double winMs = TVPProfWindowUpdateMs / n;
+            TVPProfProcessMs = TVPProfWatchMs = 0;
+            TVPProfEventMs = TVPProfContinuousMs = TVPProfWindowUpdateMs = 0;
             const Uint64 nowMs = SDL_GetTicks();
             SDL_Log("[perf] logic=%.1fms(max %.1f) update=%.1f show=%.1f other=%.1f "
+                    "[pm=%.2f swt=%.2f ev=%.2f cont=%.2f win=%.2f] "
                     "wall=%llums lockwait=%.1fms x%d max=%.1fms gpu=%d cpu=%d fail=%d"
                     "(t=%d opa=%d img=%d ch=%d pm=%d) "
                     "(other %.0f%% = script/load)",
                     perfLogic / n, perfLogicMax, perfUpdate / n, perfShowSum / n, other / n,
+                    pmMs, swtMs, evMs, contMs, winMs,
                     (unsigned long long)(nowMs - perfWindowStart), lkWaits, lkCount, lkMax,
                     gpuFrames, cpuFrames, failLine, fType, fOpa, fImg, fChild, fPremul,
                     perfLogic > 0 ? 100.0 * other / perfLogic : 0.0);

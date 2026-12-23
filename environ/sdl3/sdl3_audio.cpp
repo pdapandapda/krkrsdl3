@@ -184,7 +184,6 @@ public:
         if (spec.format == SDL_AUDIO_UNKNOWN)
         {
             SDL_Log("Couldn't create audio stream: Unknow Format!");
-            delete this;
             return false;
         }
 
@@ -205,18 +204,34 @@ public:
         {
             if (_stream)
             {
+                if (SDL_GetAudioStreamDevice(_stream) != 0)
+                    SDL_UnbindAudioStream(_stream);
                 SDL_DestroyAudioStream(_stream);
                 _stream = nullptr;
             }
-            delete this;
             return false;
         }
-        // 初始保持未绑定状态，等 Play() 时再安全挂载到混音器
-        SDL_UnbindAudioStream(_stream);
-        _bound = false;
+        // Switch 的 SDL 音频驱动在 SDL_UnbindAudioStream/SDL_BindAudioStream 时会
+        // 等设备锁（音频线程在 PlayDevice 里等硬件缓冲），每次 100ms+。而
+        // WaveSoundBuffer 每次 stop/play 都会走 Pause/Play —— 之前在这里反复
+        // unbind/bind，造成每次语音/音效起停卡住主线程 ~100-160ms。
+        // 改为：流长期保持绑定，暂停=清空+静音，播放=恢复音量，不再碰设备锁。
+        // 流可能来自空闲池（之前已绑定过，不随对象销毁而解绑）：
+        // 用 SDL 内部状态判断是否真的未绑定，避免重复 Bind 导致崩溃。
+        if (SDL_GetAudioStreamDevice(_stream) == 0)
+        {
+            if (!SDL_BindAudioStream(sdl_audio_device, _stream))
+            {
+                SDL_UnbindAudioStream(_stream);
+                SDL_DestroyAudioStream(_stream);
+                _stream = nullptr;
+                return false;
+            }
+        }
+        _bound = true;
         _need_fade_in = true;
         SDL_ClearAudioStream(_stream);
-        SDL_SetAudioStreamGain(_stream, _volume);
+        SDL_SetAudioStreamGain(_stream, 0.0f);
         return true;
     }
 
@@ -226,17 +241,18 @@ public:
 
         if (_stream)
         {
-            SDL_UnbindAudioStream(_stream);
-            _bound = false;
             SDL_SetAudioStreamGetCallback(_stream, nullptr, nullptr);
+            SDL_SetAudioStreamGain(_stream, 0.0f);
             SDL_ClearAudioStream(_stream);
-            SDL_SetAudioStreamGain(_stream, 1.0f);
+            // 保持绑定状态归还空闲池（Init 会用 SDL_GetAudioStreamDevice 检测）
+            _bound = true;
 
             std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
             if (g_shared_device && g_idle_streams.size() < TVP_AUDIO_STREAM_POOL)
                 g_idle_streams.push_back(_stream);
             else
                 SDL_DestroyAudioStream(_stream);
+            _stream = nullptr;
         }
         delete[] _bufferSizeCache;
     }
@@ -246,22 +262,19 @@ public:
     {
         if (_playing)
             return;
-        if (_stream && sdl_audio_device && !_bound)
-        {
+        if (_stream)
             SDL_SetAudioStreamGain(_stream, _volume);
-            if (SDL_BindAudioStream(sdl_audio_device, _stream))
-                _bound = true;
-        }
         _playing = true;
     }
     virtual void Pause() override
     {
         if (!_playing)
             return;
-        if (_stream && _bound)
+        if (_stream)
         {
-            SDL_UnbindAudioStream(_stream);
-            _bound = false;
+            // 不走 unbind（会等设备锁 100ms+）：静音并清空残留数据即可。
+            SDL_SetAudioStreamGain(_stream, 0.0f);
+            SDL_ClearAudioStream(_stream);
         }
         _playing = false;
     }
@@ -277,20 +290,8 @@ public:
     {
         if (_stream)
         {
-            // 此时 _stream 已解绑，不在音频回调线程中，可安全清空重采样状态
-            bool was_bound = _bound;
-            if (was_bound)
-            {
-                SDL_UnbindAudioStream(_stream);
-                _bound = false;
-            }
             SDL_ClearAudioStream(_stream);
             SDL_SetAudioStreamFormat(_stream, &spec, nullptr);
-            if (was_bound && sdl_audio_device)
-            {
-                if (SDL_BindAudioStream(sdl_audio_device, _stream))
-                    _bound = true;
-            }
         }
         _need_fade_in = true;
         queued = 0;
@@ -378,7 +379,9 @@ void TVPInitDirectSound(int freq)
         return;
 
     // 8192 帧硬件缓冲 + 设备常开，避免快进时频繁启停硬件后端或单核欠载
-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "8192");
+    // 2048 帧 (~43ms) 足够稳且延迟低；8192 帧会让 Switch audren 双缓冲单次
+    // PlayDevice 等待高达 170ms，并放大设备锁竞争。
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "2048");
     SDL_AudioSpec dev_spec = { SDL_AUDIO_S16, 2, 48000 };
     g_shared_device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev_spec);
     if (!g_shared_device)
@@ -402,7 +405,11 @@ void TVPUninitDirectSound()
 {
     std::lock_guard<std::mutex> lock(g_audio_dev_mtx);
     for (auto* stream : g_idle_streams)
+    {
+        if (SDL_GetAudioStreamDevice(stream) != 0)
+            SDL_UnbindAudioStream(stream);
         SDL_DestroyAudioStream(stream);
+    }
     g_idle_streams.clear();
     if (g_shared_device)
         SDL_CloseAudioDevice(g_shared_device);
@@ -416,6 +423,6 @@ iTVPSoundBuffer* TVPCreateSoundBuffer(tTVPWaveFormat& fmt, int bufcount)
         return nullptr;
     if (s->Init())
         return s;
-    else
-        return nullptr;
+    delete s;
+    return nullptr;
 }

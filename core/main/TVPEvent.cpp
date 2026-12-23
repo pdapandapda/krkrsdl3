@@ -1,4 +1,6 @@
 #include "tjsCommHead.h"
+#include <cstdio>
+#include <typeinfo>
 #include "TVPEvent.h"
 
 #include "TVPSystem.h"
@@ -196,6 +198,18 @@ static tTVPAtExit TVPDestroyEventQueueAtExit(TVP_ATEXIT_PRI_PREPARE, TVPDestroyE
 
 bool TVPEventDisabled = false;
 bool TVPEventInterrupting = false;
+
+double TVPProfProcessMs = 0.0;
+double TVPProfWatchMs = 0.0;
+double TVPProfEventMs = 0.0;
+double TVPProfContinuousMs = 0.0;
+double TVPProfWindowUpdateMs = 0.0;
+static double ProfNowMs()
+{
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 //---------------------------------------------------------------------------
 // TVPPostEvent
@@ -442,6 +456,7 @@ static void _TVPDeliverEventByPrio(tjs_uint prio)
         TVPEventQueue.erase(i);
 
         // event delivering
+        const double evT0 = ProfNowMs();
         try
         {
             e->Deliver();
@@ -450,6 +465,15 @@ static void _TVPDeliverEventByPrio(tjs_uint prio)
         {
             delete e;
             throw;
+        }
+        {
+            const double evMs = ProfNowMs() - evT0;
+            if (evMs >= 60.0)
+            {
+                std::fprintf(stdout, "[SLOWEV] normal prio=%d name=%s %.1fms\n", (int)prio,
+                             e->GetEventName().AsStdString().c_str(), evMs);
+                std::fflush(stdout);
+            }
         }
         delete e;
     }
@@ -479,6 +503,7 @@ static bool _TVPDeliverAllEvents2()
         TVPInputEventQueue.erase(i);
 
         // event delivering
+        const double evT0 = ProfNowMs();
         try
         {
             e->Deliver();
@@ -487,6 +512,15 @@ static bool _TVPDeliverAllEvents2()
         {
             delete e;
             throw;
+        }
+        {
+            const double evMs = ProfNowMs() - evT0;
+            if (evMs >= 60.0)
+            {
+                std::fprintf(stdout, "[SLOWEV] input type=%s tag=%d %.1fms\n", typeid(*e).name(),
+                             (int)e->GetTag(), evMs);
+                std::fflush(stdout);
+            }
         }
         delete e;
 
@@ -577,6 +611,7 @@ void TVPDeliverAllEvents()
     }
 
     TVPEventInterrupting = false;
+    const double tEv0 = ProfNowMs();
     try
     {
         try
@@ -586,6 +621,7 @@ void TVPDeliverAllEvents()
         TJS_CONVERT_TO_TJS_EXCEPTION
     }
     TVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION(TJS_N("event"));
+    TVPProfEventMs += ProfNowMs() - tEv0;
 
     if (!r)
     {
@@ -621,17 +657,21 @@ void TVPDeliverAllEvents()
                 // may be accessed by another thread. But I have no dought about
                 // that no one does care of missing one event in rare race condition.
 
+                const double tCont0 = ProfNowMs();
                 TVPDeliverContinuousEvent();
+                TVPProfContinuousMs += ProfNowMs() - tCont0;
             }
         }
         try
         {
+            const double tWin0 = ProfNowMs();
             try
             {
                 // for window content updating
                 TVPDeliverWindowUpdateEvents();
             }
             TJS_CONVERT_TO_TJS_EXCEPTION
+            TVPProfWindowUpdateMs += ProfNowMs() - tWin0;
         }
         TVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION(TJS_N("window update"));
     }
