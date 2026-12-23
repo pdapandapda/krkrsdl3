@@ -9,6 +9,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include <cmath>
+#include <cctype>
 #include <map>
 #include <vector>
 #include <thread>
@@ -520,6 +521,17 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 #endif
     ApplyVnDebugLogLevel();
 #ifdef _KRKRSDL3_SWITCH
+    /* krkr-perf.nro: 只开 perf 诊断（INFO 级），不输出海量 KAG 脚本 trace
+       （VERBOSE 级逐行写 nxlink 会把加载和运行拖慢到失真）。 */
+    if (!Argv0HasDebugTag(argc, argv))
+    {
+        std::string a0 = (argc > 0 && argv && argv[0]) ? argv[0] : "";
+        for (char& ch : a0) ch = (char)std::tolower((unsigned char)ch);
+        if (a0.find("perf") != std::string::npos)
+            SDL_SetLogPriorities(SDL_LOG_PRIORITY_INFO);
+    }
+#endif
+#ifdef _KRKRSDL3_SWITCH
     // 日志文件默认关闭：SD 卡写入很贵（实测逐行落盘能把一个逻辑帧拖到十几秒，
     // 改为缓冲后每帧仍有固定开销），而正常游玩根本不需要它。
     // 只有 ini 里写了 logfile=1 才落盘 —— 排查"从 hbmenu 启动黑一下就退回主界面"
@@ -562,12 +574,23 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     krkrsdl3::SwitchConfig cfg = krkrsdl3::LoadSwitchConfig();
     g_showFpsOverlay = cfg.show_fps;
     g_perfLogEnabled = cfg.perf;
+    /* NRO 文件名带 "perf"（krkr-debug-perf.nro）时无需改 ini 也强制开启 perf：
+       输出 [perf]/[LOOP]/[PRESENT]/[vkprof] 诊断日志（通常配合 -debug 使用）。 */
+    {
+        std::string a0 = (argc > 0 && argv && argv[0]) ? argv[0] : "";
+        std::string base = a0.substr(a0.find_last_of('/') == std::string::npos ? 0 : a0.find_last_of('/') + 1);
+        for (char& ch : base) ch = (char)std::tolower((unsigned char)ch);
+        if (base.find("perf") != std::string::npos) {
+            g_perfLogEnabled = true;
+            g_showFpsOverlay = true;
+        }
+    }
     // perf=1：打开 Vulkan 后端的阶段耗时日志（它读的是环境变量，Switch 上
     // 没有 shell，只能在这里按 ini 注入）。必须在后端初始化之前设置。
-    if (cfg.perf)
+    if (g_perfLogEnabled)
         setenv("KRKR_VK_PROF", "1", 1);
     SDL_Log("[CONFIG] renderer=%s fps=%d perf=%d logfile=%d last_target=%s",
-            cfg.renderer.c_str(), (int)cfg.show_fps, (int)cfg.perf, (int)cfg.logfile,
+            cfg.renderer.c_str(), (int)g_showFpsOverlay, (int)g_perfLogEnabled, (int)cfg.logfile,
             cfg.last_target.c_str());
 #endif
 
@@ -2122,6 +2145,7 @@ static void PresentThreadMain()
 
     uint64_t nextTick = SDL_GetTicks();
     uint64_t accMs = 0, maxMs = 0;
+    double accPrep = 0, accLocked = 0;
     int frames = 0;
     while (g_presentThreadRun.load(std::memory_order_relaxed))
     {
@@ -2131,7 +2155,16 @@ static void PresentThreadMain()
 
         int w = 1280, h = 720;
         TVPShimWindowSize(&w, &h);
+        const double pf = 1000.0 / (double)SDL_GetPerformanceFrequency();
+        const uint64_t tA = SDL_GetPerformanceCounter();
+        // 先在锁外等上一帧 GPU 完成（可能是一个 vsync 的等待），再进合成器
+        // 临界区录制/提交本帧：否则锁被占 ~15ms/16ms，逻辑线程只能跑 20fps。
+        krkrsdl3::TVPPreparePresent();
+        const uint64_t tB = SDL_GetPerformanceCounter();
         krkrsdl3::TVPRenderOnce(w, h);
+        const uint64_t tC = SDL_GetPerformanceCounter();
+        accPrep += (double)(tB - tA) * pf;
+        accLocked += (double)(tC - tB) * pf;
 
         // 呈现线程自身的帧耗时：包含等合成器锁（主线程读写盘/加载时会长时间持锁）
         const uint64_t costMs = SDL_GetTicks() - t0;
@@ -2140,10 +2173,12 @@ static void PresentThreadMain()
             maxMs = costMs;
         if (++frames >= 300)
         {
-            SDL_Log("[PRESENT] frame avg=%llums max=%llums over %d  cursor=(%.3f,%.3f)  gamefps=%.1f",
+            SDL_Log("[PRESENT] frame avg=%llums max=%llums over %d  cursor=(%.3f,%.3f)  gamefps=%.1f  prep=%.1fms locked=%.1fms",
                     (unsigned long long)(accMs / 300), (unsigned long long)maxMs, frames,
-                    (double)g_stickCursorX, (double)g_stickCursorY, (double)TVPCurrentFpsValue());
+                    (double)g_stickCursorX, (double)g_stickCursorY, (double)TVPCurrentFpsValue(),
+                    accPrep / 300.0, accLocked / 300.0);
             accMs = maxMs = 0;
+            accPrep = accLocked = 0;
             frames = 0;
         }
 
@@ -2229,6 +2264,9 @@ SDL_AppResult SDL_AppIterate(void* appstate)
     {
         static double perfLogic = 0, perfLogicMax = 0, perfUpdate = 0, perfShowSum = 0;
         static int perfFrames = 0;
+        static Uint64 perfWindowStart = 0;
+        if (perfWindowStart == 0)
+            perfWindowStart = SDL_GetTicks();
         const double pf = 1000.0 / (double)SDL_GetPerformanceFrequency();
         const double logic = (double)(profT1 - profT0) * pf;
         perfLogic += logic;
@@ -2240,12 +2278,25 @@ SDL_AppResult SDL_AppIterate(void* appstate)
         {
             const double n = (double)perfFrames;
             const double other = perfLogic - perfUpdate - perfShowSum;
+            double lkWaits = 0, lkMax = 0;
+            int lkCount = 0;
+            krkrsdl3::TVPGetCompositorLockStats(&lkWaits, &lkCount, &lkMax);
+            int gpuFrames = 0, cpuFrames = 0, failLine = 0;
+            int fType = -1, fOpa = -1, fImg = -1, fChild = -1, fPremul = -1;
+            krkrsdl3::TVPGetDrawPathCounts(&gpuFrames, &cpuFrames);
+            krkrsdl3::TVPGetGpuLayerFailInfo(&failLine, &fType, &fOpa, &fImg, &fChild, &fPremul);
+            const Uint64 nowMs = SDL_GetTicks();
             SDL_Log("[perf] logic=%.1fms(max %.1f) update=%.1f show=%.1f other=%.1f "
+                    "wall=%llums lockwait=%.1fms x%d max=%.1fms gpu=%d cpu=%d fail=%d"
+                    "(t=%d opa=%d img=%d ch=%d pm=%d) "
                     "(other %.0f%% = script/load)",
                     perfLogic / n, perfLogicMax, perfUpdate / n, perfShowSum / n, other / n,
+                    (unsigned long long)(nowMs - perfWindowStart), lkWaits, lkCount, lkMax,
+                    gpuFrames, cpuFrames, failLine, fType, fOpa, fImg, fChild, fPremul,
                     perfLogic > 0 ? 100.0 * other / perfLogic : 0.0);
             perfLogic = perfLogicMax = perfUpdate = perfShowSum = 0;
             perfFrames = 0;
+            perfWindowStart = nowMs;
         }
     }
     // 独立呈现线程已启动：本函数只推进逻辑，呈现与光标交给该线程，

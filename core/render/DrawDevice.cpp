@@ -20,6 +20,27 @@
 #include "TVPDebug.h"
 #include "TVPSystem.h"
 #include "TVPSettings.h"
+#include <atomic>
+
+namespace krkrsdl3
+{
+static std::atomic<int> g_drawPathGpuFrames{0};
+static std::atomic<int> g_drawPathCpuFrames{0};
+void TVPNoteCompositePath(bool gpu)
+{
+    if (gpu)
+        g_drawPathGpuFrames.fetch_add(1, std::memory_order_relaxed);
+    else
+        g_drawPathCpuFrames.fetch_add(1, std::memory_order_relaxed);
+}
+void TVPGetDrawPathCounts(int* gpuFrames, int* cpuFrames)
+{
+    if (gpuFrames)
+        *gpuFrames = g_drawPathGpuFrames.exchange(0, std::memory_order_relaxed);
+    if (cpuFrames)
+        *cpuFrames = g_drawPathCpuFrames.exchange(0, std::memory_order_relaxed);
+}
+} // namespace krkrsdl3
 
 //---------------------------------------------------------------------------
 // オプション
@@ -558,12 +579,14 @@ void tTVPBasicDrawDevice::Update()
                 if (lm->UpdateToDrawDeviceGPU(GpuCompositor, (int)w, (int)h))
                 {
                     LastFrameWasGPU = true;
+                    krkrsdl3::TVPNoteCompositePath(true);
                     return;
                 }
             }
         }
     }
     LastFrameWasGPU = false;
+    krkrsdl3::TVPNoteCompositePath(false);
     // 外部 GPU 内容图层（Live2D/E-mote）在 CPU 合成前同步回读物化
     if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
         lm->MaterializeExternalGPULayers();

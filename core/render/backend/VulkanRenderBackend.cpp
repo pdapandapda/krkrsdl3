@@ -262,6 +262,7 @@ public:
     bool Initialize();
     void Shutdown();
 
+    void PreparePresent() override;
     void BeginFrame(int winWidth, int winHeight) override;
     void EndFrame() override;
 
@@ -1311,6 +1312,18 @@ bool VulkanRenderBackend::CreateSampler()
 //---------------------------------------------------------------------------
 // 帧控制（窗口）
 //---------------------------------------------------------------------------
+void VulkanRenderBackend::PreparePresent()
+{
+    // 由独立呈现线程在拿合成器锁之前调用：上一帧的栅栏可能还要等一个 vsync，
+    // 提前在锁外等掉；BeginFrame 里再等时栅栏已置位，立即返回。
+    // 帧栅栏只有呈现线程自己在 BeginFrame 重置/提交，逻辑线程不碰它，
+    // 因此这里不加锁读取 swapchain_/frameFence_ 是安全的。
+    if (!initialized_ || !swapchain_ || swapchainDirty_ || frameFence_ == VK_NULL_HANDLE)
+        return;
+    auto _t = VkProf::Time(VkProf::Get().waitFenceMs);
+    vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, 500000000ull);
+}
+
 void VulkanRenderBackend::BeginFrame(int winWidth, int winHeight)
 {
     if (!initialized_)

@@ -13,9 +13,38 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 
 using namespace krkrsdl3;
 using Backend = krkrsdl3::iTVPRenderBackend;
+
+// GPU 合成失败诊断：记录最后一次 RenderNode/DrawImage/EnsureSourceTexture 回退的行号
+static std::atomic<int> g_gpuLayerFailLine{0};
+// 失败时正在处理的节点信息（仅诊断）
+static std::atomic<int> g_failType{-1}, g_failOpa{-1}, g_failImg{-1}, g_failChildren{-1},
+    g_failPremul{-1}, g_failDepth{-1};
+static bool GpuFail(int line)
+{
+    g_gpuLayerFailLine.store(line, std::memory_order_relaxed);
+    return false;
+}
+namespace krkrsdl3
+{
+void TVPGetGpuLayerFailLine(int* line)
+{
+    if (line)
+        *line = g_gpuLayerFailLine.exchange(0, std::memory_order_relaxed);
+}
+void TVPGetGpuLayerFailInfo(int* line, int* type, int* opa, int* img, int* children, int* premul)
+{
+    if (line) *line = g_gpuLayerFailLine.exchange(0, std::memory_order_relaxed);
+    if (type) *type = g_failType.exchange(-1, std::memory_order_relaxed);
+    if (opa) *opa = g_failOpa.exchange(-1, std::memory_order_relaxed);
+    if (img) *img = g_failImg.exchange(-1, std::memory_order_relaxed);
+    if (children) *children = g_failChildren.exchange(-1, std::memory_order_relaxed);
+    if (premul) *premul = g_failPremul.exchange(-1, std::memory_order_relaxed);
+}
+} // namespace krkrsdl3
 
 namespace
 {
@@ -116,13 +145,13 @@ void tTVPGPULayerCompositor::TrimSourceCache()
 void* tTVPGPULayerCompositor::EnsureSourceTexture(iTVPTexture2D* cpuTex)
 {
     if (!cpuTex || !backend_)
-        return nullptr;
+        { g_gpuLayerFailLine.store(__LINE__, std::memory_order_relaxed); return nullptr; }
     if (cpuTex->GetFormat() != TVPTextureFormat::RGBA)
-        return nullptr;
+        { g_gpuLayerFailLine.store(__LINE__, std::memory_order_relaxed); return nullptr; }
     const int w = (int)cpuTex->GetWidth();
     const int h = (int)cpuTex->GetHeight();
     if (w <= 0 || h <= 0)
-        return nullptr;
+        { g_gpuLayerFailLine.store(__LINE__, std::memory_order_relaxed); return nullptr; }
     const uint64_t inst = cpuTex->GetInstanceId();
     const uint64_t ver = cpuTex->GetContentVersion();
 
@@ -161,14 +190,14 @@ void* tTVPGPULayerCompositor::EnsureSourceTexture(iTVPTexture2D* cpuTex)
         e->height = h;
         e->version = 0;
         if (!e->gpu)
-            return nullptr;
+            { g_gpuLayerFailLine.store(__LINE__, std::memory_order_relaxed); return nullptr; }
     }
     if (e->instanceId != inst || e->version != ver || ver == 0)
     {
         const void* pixels = cpuTex->GetScanLineForRead(0);
         const int pitch = cpuTex->GetPitch();
         if (!pixels || pitch <= 0)
-            return nullptr;
+            { g_gpuLayerFailLine.store(__LINE__, std::memory_order_relaxed); return nullptr; }
         backend_->UpdateTexture(e->gpu, (const uint8_t*)pixels, w, h, pitch);
         e->instanceId = inst;
         e->version = ver;
@@ -209,7 +238,7 @@ bool tTVPGPULayerCompositor::DrawImage(tTJSNI_BaseLayer* node,
         cpuTex = bmp->GetTexture();
         gpu = EnsureSourceTexture(cpuTex);
         if (!gpu)
-            return false;
+            return GpuFail(__LINE__);
         iw = (int)cpuTex->GetWidth();
         ih = (int)cpuTex->GetHeight();
     }
@@ -228,7 +257,7 @@ bool tTVPGPULayerCompositor::DrawImage(tTJSNI_BaseLayer* node,
     const int sx1 = vis.right - imgX;
     const int sy1 = vis.bottom - imgY;
     if (sx0 < 0 || sy0 < 0 || sx1 > iw || sy1 > ih)
-        return false;
+        return GpuFail(__LINE__);
 
     float u0, v0, u1, v1;
     if (useGpuSource)
@@ -327,7 +356,7 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
             return true;
     }
     if (node->InTransition)
-        return false;
+        return GpuFail(__LINE__);
 
     const int ox = parentOriginX + node->Rect.left;
     const int oy = parentOriginY + node->Rect.top;
@@ -348,6 +377,12 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
         opa = 0;
     if (opa > 255)
         opa = 255;
+    g_failType.store(type, std::memory_order_relaxed);
+    g_failOpa.store(opa, std::memory_order_relaxed);
+    g_failImg.store(node->MainImage ? 1 : 0, std::memory_order_relaxed);
+    g_failChildren.store((int)node->Children.GetCount(), std::memory_order_relaxed);
+    g_failPremul.store(ctx.premul ? 1 : 0, std::memory_order_relaxed);
+    g_failDepth.store(ctx.depth, std::memory_order_relaxed);
 
     // 是否存在可见子节点
     bool hasSeenChild = false;
@@ -391,7 +426,7 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
                 {
                     const uint32_t neutral = node->NeutralColor;
                     if (ctx.premul && ((neutral >> 24) & 0xff) != 0xff)
-                        return false; // 仅支持不透明纯色填充进预乘组目标
+                        return GpuFail(__LINE__); // 仅支持不透明纯色填充进预乘组目标
                     const int fillMode =
                         ctx.premul ? Backend::BM_PREMUL_FILL : Backend::BM_FILL;
                     if (hasSeenChild)
@@ -429,9 +464,9 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
             }
             // 半透明 ltOpaque：仅支持无子节点的叶子层
             if (hasSeenChild)
-                return false;
+                return GpuFail(__LINE__);
             if (!node->MainImage)
-                return false;
+                return GpuFail(__LINE__);
             {
                 const int mode = ctx.premul ? Backend::BM_PREMUL_OPAQUE : Backend::BM_CONSTALPHA;
                 return DrawImage(node, ox, oy, clip, ctx, mode, (float)opa / 255.0f);
@@ -463,12 +498,12 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
                 }
                 // 组透明度 <255：渲染到预乘 alpha 临时目标，再按组透明度合成回父目标
                 if (ctx.depth >= 8)
-                    return false;
+                    return GpuFail(__LINE__);
                 const int gw = clip.get_width();
                 const int gh = clip.get_height();
                 GroupTarget* gt = AcquireGroupTarget(gw, gh);
                 if (!gt)
-                    return false;
+                    return GpuFail(__LINE__);
                 backend_->SetTarget(gt->handle);
                 backend_->ClearTarget(true);
 
@@ -496,7 +531,7 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
                 }
                 void* groupTex = backend_->GetTargetTexture(gt->handle);
                 if (!groupTex)
-                    return false;
+                    return GpuFail(__LINE__);
                 backend_->SetTarget(ctx.target);
                 backend_->SetBlend(Backend::BM_PREMUL_OVER, (float)opa / 255.0f, nullptr,
                                    nullptr);
@@ -514,12 +549,37 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
             }
             return true;
         }
+        case (int)ltAddAlpha: {
+            // addalpha 图层（KAG 对话框等常用）：MainImage 以 additive-alpha（预乘）
+            // 形式存储，CPU 侧对应 bmAddAlpha / bmAddAlphaOnAlpha：
+            //   d' = s + d*(1 - s.a)（颜色与 alpha 同一公式）
+            // 与后端 BM_PREMUL_OVER（method 13 + 管线 9：ONE / ONE_MINUS_SRC_ALPHA）
+            // 完全一致；opacity 通过 shader 缩放预乘色与 alpha 实现。
+            if (node->MainImage)
+            {
+                if (!DrawImage(node, ox, oy, clip, ctx, Backend::BM_PREMUL_OVER,
+                               (float)opa / 255.0f))
+                    return false;
+            }
+            if (hasSeenChild)
+            {
+                for (tjs_int i = 0; i < childCount; ++i)
+                {
+                    tTJSNI_BaseLayer* child = node->Children[i];
+                    if (!child)
+                        continue;
+                    if (!RenderNode(child, ox, oy, clip, ctx, false))
+                        return false;
+                }
+            }
+            return true;
+        }
         default: {
             // 其他混合类型：只支持直接画到最终目标（不在 alpha 组/预乘组内）的叶子层
             if (hasSeenChild)
-                return false;
+                return GpuFail(__LINE__);
             if (ctx.premul || ctx.insideAlphaGroup)
-                return false;
+                return GpuFail(__LINE__);
             if (!node->MainImage)
                 return true;
             int mode = -1;
@@ -535,7 +595,7 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
                     mode = Backend::BM_MUL_RM;
                     break;
                 default:
-                    return false;
+                    return GpuFail(__LINE__);
             }
             return DrawImage(node, ox, oy, clip, ctx, mode, (float)opa / 255.0f);
         }
@@ -545,8 +605,9 @@ bool tTVPGPULayerCompositor::RenderNode(tTJSNI_BaseLayer* node,
 bool tTVPGPULayerCompositor::Render(tTJSNI_BaseLayer* primary, int width, int height)
 {
     rendered_ = false;
+    g_gpuLayerFailLine.store(0, std::memory_order_relaxed);
     if (!primary || width <= 0 || height <= 0)
-        return false;
+        return GpuFail(__LINE__);
 
     // 环境变量开关：KRKR_GPU_LAYERS=0 可强制走 CPU 合成（调试/兼容）
     static int forceCpu = -1;
@@ -556,11 +617,11 @@ bool tTVPGPULayerCompositor::Render(tTJSNI_BaseLayer* primary, int width, int he
         forceCpu = (env && (env[0] == '0' || env[0] == 'n' || env[0] == 'N')) ? 1 : 0;
     }
     if (forceCpu)
-        return false;
+        return GpuFail(__LINE__);
 
     iTVPRenderBackend* be = TVPGetRenderBackend();
     if (!be || !be->IsHardware())
-        return false;
+        return GpuFail(__LINE__);
     if (be != backend_)
     {
         if (backend_)
@@ -580,13 +641,13 @@ bool tTVPGPULayerCompositor::Render(tTJSNI_BaseLayer* primary, int width, int he
     {
         compositeTarget_ = backend_->CreateTarget(width, height);
         if (!compositeTarget_)
-            return false;
+            return GpuFail(__LINE__);
     }
     if (!dummyTex_)
     {
         dummyTex_ = backend_->CreateTexture(1, 1);
         if (!dummyTex_)
-            return false;
+            return GpuFail(__LINE__);
         const uint8_t px[4] = {255, 255, 255, 255};
         backend_->UpdateTexture(dummyTex_, px, 1, 1, 4);
     }
@@ -614,6 +675,7 @@ bool tTVPGPULayerCompositor::Render(tTJSNI_BaseLayer* primary, int width, int he
     tTVPRect canvas(0, 0, width, height);
     if (!RenderNode(primary, 0, 0, canvas, rootCtx, true))
     {
+        // 不覆盖内部具体的失败行号（RenderNode 内已通过 GpuFail 记录）
         rendered_ = false;
         return false;
     }

@@ -53,6 +53,8 @@ namespace krkrsdl3
 // 递归性保证 RenderOnce 内部再调 CreateTexture/UpdateTexture 不会自锁。
 void TVPLockCompositor();
 void TVPUnlockCompositor();
+// 锁等待统计（诊断用）：累计等待 ms、次数、单次最大 ms；读取后清零
+void TVPGetCompositorLockStats(double* waitMs, int* waitCount, double* maxMs);
 
 class tTVPCompositorLock
 {
@@ -89,6 +91,10 @@ public:
     virtual bool IsHardware() const { return false; }
 
     // ---- 帧控制（由 TVPRenderOnce 统一调度）----
+    // 呈现在不持合成器锁时先调用：后端可在此等上一帧 GPU 完成/栅栏，
+    // 把阻塞等待移出临界区（否则等 vsync 的十几毫秒里逻辑线程全被卡住）。
+    // 默认空实现；调用后 BeginFrame 里的等待应几乎立即返回。
+    virtual void PreparePresent() {}
     virtual void BeginFrame(int winWidth, int winHeight) = 0;
     virtual void EndFrame() = 0; // 提交并呈现（SwapBuffers / Present / vkQueuePresent）
 
@@ -317,7 +323,17 @@ TVPSprite* KRKR_Get_Current_Sprite();
 void TVPJoinTexture(TVPSprite* sp);
 void TVPDepartTexture(TVPSprite* sp);
 // 渲染函数
+// 呈现前准备（不持合成器锁）：等上一帧完成，避免把 GPU/vsync 等待算进锁内。
+// 只有独立呈现线程需要调用；单线程路径直接走 TVPRenderOnce 即可。
+void TVPPreparePresent();
 void TVPRenderOnce(int winWidth, int winHeight);
+// 诊断：GPU 图层合成路径 / CPU 回退路径的帧数（读取后清零）
+void TVPNoteCompositePath(bool gpu);
+void TVPGetDrawPathCounts(int* gpuFrames, int* cpuFrames);
+// 诊断：GPU 图层合成最近一次失败的行号（0=无）
+void TVPGetGpuLayerFailLine(int* line);
+// 诊断：同时给出失败时正在处理的节点信息
+void TVPGetGpuLayerFailInfo(int* line, int* type, int* opa, int* img, int* children, int* premul);
 void TVPCreateTexture(TVPSprite& sp);
 void TVPUpdateTexture(TVPSprite* sp, uint8_t* buff, int width, int height, int pitch);
 void TVPDestroyTexture(TVPSprite* sp);

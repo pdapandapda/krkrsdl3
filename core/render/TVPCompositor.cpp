@@ -4,6 +4,9 @@
 #include "PlatformView.h" // TVPReleaseGLContext（GL 上下文跨线程交接）
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <vector>
 #include <mutex>
 
@@ -32,9 +35,39 @@ static std::recursive_mutex& CompositorMutex()
 // 递归深度：同一时刻只有持锁线程访问，解锁后归零，普通静态变量即可。
 // Switch/devkitA64 下 thread_local 首次 TLS 访问会崩溃，不能使用。
 static int CompositorLockDepth = 0;
+// 锁等待统计（诊断）：只在拿锁前后各取一次时间，开销可忽略
+static std::atomic<uint64_t> LockWaitNs{0};
+static std::atomic<int> LockWaitCount{0};
+static std::atomic<uint64_t> LockWaitMaxNs{0};
+void TVPGetCompositorLockStats(double* waitMs, int* waitCount, double* maxMs)
+{
+    const uint64_t ns = LockWaitNs.exchange(0, std::memory_order_relaxed);
+    const int cnt = LockWaitCount.exchange(0, std::memory_order_relaxed);
+    const uint64_t mx = LockWaitMaxNs.exchange(0, std::memory_order_relaxed);
+    if (waitMs)
+        *waitMs = (double)ns / 1e6;
+    if (waitCount)
+        *waitCount = cnt;
+    if (maxMs)
+        *maxMs = (double)mx / 1e6;
+}
 void TVPLockCompositor()
 {
+    const auto t0 = std::chrono::steady_clock::now();
     CompositorMutex().lock();
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t waited =
+        (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    if (waited > 50000) // > 0.05ms 才记，过滤无竞争
+    {
+        LockWaitNs.fetch_add(waited, std::memory_order_relaxed);
+        LockWaitCount.fetch_add(1, std::memory_order_relaxed);
+        uint64_t prev = LockWaitMaxNs.load(std::memory_order_relaxed);
+        while (waited > prev &&
+               !LockWaitMaxNs.compare_exchange_weak(prev, waited, std::memory_order_relaxed))
+        {
+        }
+    }
     ++CompositorLockDepth;
 }
 void TVPUnlockCompositor()
@@ -179,6 +212,15 @@ static void TVPCalcLetterbox(TVPSprite* sp, int winWidth, int winHeight)
     sp->scale = currScale;
     sp->xPos = (winWidth - currScale * sp->width) / 2.0f;
     sp->yPos = (winHeight - currScale * sp->height) / 2.0f;
+}
+
+void TVPPreparePresent()
+{
+    // 注意这里故意不拿合成器锁：等待上一帧栅栏可能长达一个 vsync 周期，
+    // 持锁等待会把逻辑线程的上传/合成全部堵住（实测只能跑到 20~30fps）。
+    iTVPRenderBackend* backend = TVPGetRenderBackend();
+    if (backend)
+        backend->PreparePresent();
 }
 
 void TVPRenderOnce(int winWidth, int winHeight)
