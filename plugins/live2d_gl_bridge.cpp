@@ -1417,7 +1417,8 @@ static bool Live2DTryPresentGPU(unsigned int fbo, unsigned int tex, int w, int h
     auto *obj = static_cast<iTJSDispatch2 *>(layerObj);
     tTJSNI_BaseLayer *layer = nullptr;
     if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE, tTJSNC_Layer::ClassID,
-                                              (iTJSNativeInstance **)&layer)) || !layer)
+                                              (iTJSNativeInstance **)&layer)) || !layer ||
+        layer->IsShutdown())
         return false;
     tjs_int lw = (tjs_int)layer->GetImageWidth();
     tjs_int lh = (tjs_int)layer->GetImageHeight();
@@ -1560,7 +1561,7 @@ int Live2DTryPumpPreviousReadback(void *layerObj)
     if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
                                               tTJSNC_Layer::ClassID,
                                               (iTJSNativeInstance **)&layer)) ||
-        !layer) {
+        !layer || layer->IsShutdown()) {
         return 3;
     }
     if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0)
@@ -1629,7 +1630,7 @@ bool Live2DReadbackAfterDraw(unsigned int fbo, unsigned int tex, int w, int h, v
     if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
                                               tTJSNC_Layer::ClassID,
                                               (iTJSNativeInstance **)&layer)) ||
-        !layer) {
+        !layer || layer->IsShutdown()) {
         return false;
     }
     if (layer->GetImageWidth() == 0 || layer->GetImageHeight() == 0)

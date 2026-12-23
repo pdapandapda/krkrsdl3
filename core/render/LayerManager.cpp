@@ -1239,8 +1239,16 @@ void tTVPLayerManager::UpdateToDrawDeviceWithExternalMaterialize()
 {
     if (!Primary)
         return;
-    Primary->BeforeCompletion();
+    // 顺序很关键：
+    //  1) 先触发各层 onPaint（游戏脚本在这里驱动 Live2D 更新 Vulkan 目标）；
+    //  2) 物化外部 GPU 源到 MainImage —— 必须早于 BeforeCompletion，因为
+    //     BeforeCompletion 内的转场会对 TransDrawable.Src1Bmp/Src2Bmp 做
+    //     Complete() 快照；快照早于物化会拍到 Live2D 开启前的静态回退图；
+    //  3) BeforeCompletion 处理转场（onPaint 已被消费，不会重复触发）；
+    //  4) CPU 合成。
+    Primary->TriggerOnPaintEvents();
     MaterializeExternalGPULayers();
+    Primary->BeforeCompletion();
     Primary->CompleteForWindow(this, true);
 }
 //---------------------------------------------------------------------------

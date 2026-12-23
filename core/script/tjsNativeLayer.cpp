@@ -6246,6 +6246,21 @@ void tTJSNI_BaseLayer::UpdateAllChildren(bool tempupdate)
     TVP_LAYER_FOR_EACH_CHILD_END
 }
 //---------------------------------------------------------------------------
+void tTJSNI_BaseLayer::TriggerOnPaintEvents()
+{
+    if (InCompletion)
+        return;
+    if (CallOnPaint)
+    {
+        CallOnPaint = false;
+        static ttstr eventname(TJS_N("onPaint"));
+        TVPPostEvent(Owner, Owner, eventname, 0, TVP_EPT_IMMEDIATE, 0, NULL);
+    }
+    TVP_LAYER_FOR_EACH_CHILD_BEGIN(child)
+    child->TriggerOnPaintEvents();
+    TVP_LAYER_FOR_EACH_CHILD_END
+}
+//---------------------------------------------------------------------------
 void tTJSNI_BaseLayer::BeforeCompletion()
 {
     // called before the drawing is processed

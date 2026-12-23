@@ -249,6 +249,9 @@ private:
 
 public:
     tTVPLayerManager* GetManager() const { return Manager; }
+    // 图层已 invalidate（窗口关闭/销毁流程中 native 实例已释放图像与 Manager，
+    // 但外部插件可能仍持有其 TJS 对象引用），此时不得再调用 Update 等方法。
+    bool IsShutdown() const { return Shutdown; }
     class iTVPLayerTreeOwner* GetLayerTreeOwner() const;
 
     //---------------------------------------------------- tree management --
@@ -1055,7 +1058,10 @@ private:
     void ParentUpdate(); // called when layer moves
 
     bool InCompletion;       // update/completion pipe line is processing
-    void BeforeCompletion(); // called before the drawing is processed
+    void BeforeCompletion();
+    // 只触发本层树上的 onPaint 事件（不处理转场/快照），供外部 GPU 源在
+    // BeforeCompletion 做转场快照前先把最新内容物化进 MainImage。
+    void TriggerOnPaintEvents(); // called before the drawing is processed
     void AfterCompletion();  // called after the drawing is processed
 
     void QueryUpdateExcludeRect(tTVPRect& rect, bool parentvisible);

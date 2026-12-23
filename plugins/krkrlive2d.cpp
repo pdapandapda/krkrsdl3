@@ -63,10 +63,17 @@ bool KrkrLive2DUseVulkanRenderer() { return g_useVulkanRenderer; }
 
 static tTJSNI_BaseLayer *ResolveBaseLayer(iTJSDispatch2 *obj) {
     if (!obj) return nullptr;
+    // 窗口关闭/销毁时 KAGWindow 会先 invalidate 其所有图层对象；registered layer
+    // 在插件里仍持有 AddRef，但 native instance 已 Shutdown（MainImage/Manager 已
+    // 释放）。若继续拿它 Update/SetImageModified 会踩空崩溃，这里必须校验有效。
+    if (!TJSIsObjectValid(obj->IsValid(0, NULL, NULL, obj)))
+        return nullptr;
     tTJSNI_BaseLayer *layer = nullptr;
     if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
                                               tTJSNC_Layer::ClassID,
                                               (iTJSNativeInstance **)&layer)) || !layer)
+        return nullptr;
+    if (layer->IsShutdown())
         return nullptr;
     return layer;
 }
@@ -767,6 +774,9 @@ public:
 
     bool UpdateVulkan() {
         if (!loaded_ || !GetModel() || !useVulkan_) return false;
+        // 主窗口已被关闭/销毁（退出流程中 TVPDeliverContinuousEvent 仍可能在本帧
+        // 末尾被派发一次）：此时图层树正在失效/释放，绝不能再触碰图层 Update。
+        if (TVPGetWindowCount() <= 0) return false;
         const auto tStart = std::chrono::steady_clock::now();
         auto now = tStart;
         float dt = 0.016f;
@@ -800,7 +810,10 @@ public:
         if (layer) {
             bindLayer = layer->FindVisibleAliasLayer();
             if (!bindLayer) bindLayer = layer;
+            if (bindLayer->IsShutdown()) bindLayer = nullptr;
         }
+        // 窗口关闭/销毁后图层可能已失效：不再触碰图层，也不继续提交 Live2D 绘制
+        if (!layer || !bindLayer) return false;
         // GPU 合成器要求 GpuSource 纹理尺寸与图层 MainImage 一致，否则会回退采样
         // 图层自己的 CPU 纹理（没有新像素 → Live2D 不显示）。因此优先用图层尺寸
         // 作为渲染目标尺寸；图层还没有尺寸时按模型 canvas 尺寸并设置图层尺寸。

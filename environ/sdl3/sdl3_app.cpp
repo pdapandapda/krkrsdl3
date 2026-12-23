@@ -2463,6 +2463,9 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
     // 退出阶段析构顺序难控且曾在此崩溃/卡死）。Switch 进入 __libnx_exit -> __appExit，
     // Linux 直接结束进程，避免静态析构拖住退出。
     fprintf(stderr, "[EXIT] AppQuit done, calling _exit(0)\n");
+    // 不能 fflush(nullptr)：全 stream 刷新会在其他线程仍持 stdio 锁时死锁；
+    // 分别刷新 stdout/stderr 即可（tee 管道下 spdlog 走的 stdout）。
+    fflush(stdout);
     fflush(stderr);
     _exit(0);
 #endif
