@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,7 +26,11 @@
 #include "WindowManager.h"
 #include "live2d_log.h"
 #include "live2d_gl_bridge.h"
+#include "live2d_vk_bridge.h"
+#include "tjsNativeLayer.h"
+#include "TVPCompositor.h"
 #include <GLES3/gl3.h>
+#include <vulkan/vulkan.h>
 
 #include "Kirikiroid2/minizip/unzip.h"
 #include "Kirikiroid2/minizip/ioapi.h"
@@ -42,6 +47,7 @@
 #include "Motion/CubismMotion.hpp"
 #include "Motion/CubismMotionManager.hpp"
 #include "Rendering/OpenGL/CubismRenderer_OpenGLES2.hpp"
+#include "Rendering/Vulkan/CubismRenderer_Vulkan.hpp"
 #include "Math/CubismMatrix44.hpp"
 #include "Id/CubismIdManager.hpp"
 
@@ -50,6 +56,20 @@ extern bool g_vnDiagEnabled;
 #define NCB_MODULE_NAME TJS_N("krkrlive2d.dll")
 
 using namespace Live2D::Cubism::Framework;
+
+// OpenGLES2 渲染器的 CubismRenderer::Create 会调用它选择 Vulkan 渲染器
+static bool g_useVulkanRenderer = false;
+bool KrkrLive2DUseVulkanRenderer() { return g_useVulkanRenderer; }
+
+static tTJSNI_BaseLayer *ResolveBaseLayer(iTJSDispatch2 *obj) {
+    if (!obj) return nullptr;
+    tTJSNI_BaseLayer *layer = nullptr;
+    if (TJS_FAILED(obj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
+                                              tTJSNC_Layer::ClassID,
+                                              (iTJSNativeInstance **)&layer)) || !layer)
+        return nullptr;
+    return layer;
+}
 
 // Texture loaders defined in krkrgles.cpp
 extern "C" GLuint LoadKtxTexture(const uint8_t *data, size_t dataSize);
@@ -415,6 +435,10 @@ public:
         g_activeModels.erase(
             std::remove(g_activeModels.begin(), g_activeModels.end(), this),
             g_activeModels.end());
+        if (useVulkan_) {
+            DestroyVulkanTarget();
+            return;
+        }
         // 析构发生在脚本引擎销毁阶段/退出阶段，主线程当前可能没有插件 EGL
         // 上下文（Vulkan 后端无 GL 上下文）：直接调 glDelete* 会崩溃/报错退出。
         Live2DGL::Scope glScope;
@@ -428,6 +452,14 @@ public:
     bool LoadFromL2D(const std::vector<uint8_t> &zipData, const std::string &baseName) {
         EnsureCubismInitialized();
         baseName_ = baseName;
+
+        // 引擎 Vulkan 后端可用且启用动态渲染时，Cubism 直接用 Vulkan 渲染进
+        // 引擎离屏 Target（零 CPU 回读）；否则保留旧 EGL/GLES + 异步回读路径。
+        useVulkan_ = Live2DVk::Available() && Live2DVk::EnsureInit();
+        std::unique_ptr<Live2DGL::Scope> glLoadScope;
+        if (!useVulkan_)
+            glLoadScope = std::make_unique<Live2DGL::Scope>();
+        spdlog::info("krkrlive2d: renderer={}", useVulkan_ ? "vulkan(direct)" : "gles2(readback)");
 
         ZipArchive archive;
         if (!ExtractZipToMemory(zipData.data(), zipData.size(), archive)) {
@@ -486,6 +518,40 @@ public:
 
             L2D_LOGI("tex #{}: texPath='{}' ktxPath='{}'", i, texPath, ktxPath);
 
+            if (useVulkan_) {
+                Live2DDecodedTexture decoded;
+                bool ok = false;
+                const char *srcKind = "none";
+                auto ktxIt = archive.find(ktxPath);
+                if (ktxIt != archive.end()) {
+                    ok = Live2DDecodeKtxRGBA(ktxIt->second.data(), ktxIt->second.size(), &decoded);
+                    if (ok) srcKind = "ktx";
+                }
+                if (!ok) {
+                    auto texIt = archive.find(texPath);
+                    if (texIt != archive.end()) {
+                        ok = Live2DDecodePngRGBA(texIt->second.data(), texIt->second.size(), &decoded);
+                        if (ok) srcKind = "png";
+                    }
+                }
+                if (!ok) {
+                    decoded.width = 1;
+                    decoded.height = 1;
+                    decoded.mips.assign(1, std::vector<uint8_t>{255, 255, 255, 255});
+                    srcKind = "white";
+                    L2D_LOGW("tex #{}: decode failed, using 1x1 white placeholder", i);
+                }
+                CubismImageVulkan img;
+                if (!Live2DVk::CreateTextureRGBA(decoded, &img)) {
+                    spdlog::error("krkrlive2d: Vulkan texture upload failed for tex #{}", i);
+                    return false;
+                }
+                vkTextures_.push_back(img);
+                L2D_LOGI("tex #{}: Vulkan texture {} {}x{} mips={}", i, srcKind,
+                         decoded.width, decoded.height, (int)decoded.mips.size());
+                continue;
+            }
+
             GLuint texId = 0;
 
             auto ktxIt = archive.find(ktxPath);
@@ -529,18 +595,40 @@ public:
             textureIds_.push_back(texId);
         }
 
-        CreateRenderer(static_cast<csmUint32>(std::max<float>(1.0f, GetModel()->GetCanvasWidthPixel())),
-                       static_cast<csmUint32>(std::max<float>(1.0f, GetModel()->GetCanvasHeightPixel())));
-        auto *renderer = GetRenderer<Rendering::CubismRenderer_OpenGLES2>();
-        if (!renderer) {
-            spdlog::error("krkrlive2d: failed to create renderer");
-            return false;
+        const int canvasW = (int)std::max<float>(1.0f, GetModel()->GetCanvasWidthPixel());
+        const int canvasH = (int)std::max<float>(1.0f, GetModel()->GetCanvasHeightPixel());
+        fboW_ = canvasW;
+        fboH_ = canvasH;
+        if (useVulkan_) {
+            // 呈现线程可能同时在提交队列：渲染器初始化会做一次性命令提交，
+            // 用合成器锁串行化。
+            krkrsdl3::tTVPCompositorLock initLock;
+            Live2DVk::PrepareExtent(canvasW, canvasH);
+            g_useVulkanRenderer = true;
+            CreateRenderer(static_cast<csmUint32>(canvasW), static_cast<csmUint32>(canvasH));
+            g_useVulkanRenderer = false;
+            auto *renderer = GetRenderer<Rendering::CubismRenderer_Vulkan>();
+            if (!renderer) {
+                spdlog::error("krkrlive2d: failed to create Vulkan renderer");
+                return false;
+            }
+            for (int i = 0; i < static_cast<int>(vkTextures_.size()); ++i)
+                renderer->BindTexture(vkTextures_[static_cast<size_t>(i)]);
+            renderer->SetMvpMatrix(&projMatrix_);
+            renderer->IsPremultipliedAlpha(false);
+        } else {
+            CreateRenderer(static_cast<csmUint32>(canvasW), static_cast<csmUint32>(canvasH));
+            auto *renderer = GetRenderer<Rendering::CubismRenderer_OpenGLES2>();
+            if (!renderer) {
+                spdlog::error("krkrlive2d: failed to create renderer");
+                return false;
+            }
+            for (int i = 0; i < static_cast<int>(textureIds_.size()); ++i)
+                renderer->BindTexture(static_cast<csmUint32>(i),
+                                      textureIds_[static_cast<size_t>(i)]);
+            renderer->SetMvpMatrix(&projMatrix_);
+            renderer->IsPremultipliedAlpha(false);
         }
-        for (int i = 0; i < static_cast<int>(textureIds_.size()); ++i)
-            renderer->BindTexture(static_cast<csmUint32>(i),
-                                  textureIds_[static_cast<size_t>(i)]);
-        renderer->SetMvpMatrix(&projMatrix_);
-        renderer->IsPremultipliedAlpha(false);
 
         csmInt32 eyeBlinkCount = setting_->GetEyeBlinkParameterCount();
         for (csmInt32 i = 0; i < eyeBlinkCount; ++i) {
@@ -591,7 +679,8 @@ public:
         }
 
         loaded_ = true;
-        EnsureBlitProgram();
+        if (!useVulkan_)
+            EnsureBlitProgram();
         EnsureContinuousHook();
         spdlog::info("krkrlive2d: model loaded: {} ({} parts, {} drawables, {} textures, {} motions) "
                      "canvas={}x{} canvasPx={}x{} ppu={}",
@@ -606,6 +695,187 @@ public:
                      static_cast<int>(GetModel()->GetCanvasHeightPixel()),
                      GetModel()->GetPixelsPerUnit());
         return true;
+    }
+
+    bool UsesVulkan() const { return useVulkan_; }
+
+    void DestroyVulkanTarget() {
+        gpuSource_.Detach();
+        if (vkTarget_) {
+            auto *backend = krkrsdl3::TVPGetRenderBackend();
+            if (backend) {
+                krkrsdl3::tTVPCompositorLock lock;
+                Live2DVk::WaitPresentIdle();
+                Live2DVk::WaitQueueIdle();
+                backend->DestroyTarget(vkTarget_);
+            }
+            vkTarget_ = nullptr;
+            vkTargetW_ = vkTargetH_ = 0;
+        }
+    }
+
+    void EnsureVulkanTarget(int w, int h) {
+        if (vkTarget_ && vkTargetW_ == w && vkTargetH_ == h) return;
+        auto *backend = krkrsdl3::TVPGetRenderBackend();
+        if (!backend) return;
+        DestroyVulkanTarget();
+        krkrsdl3::tTVPCompositorLock lock;
+        vkTarget_ = backend->CreateTarget(w, h);
+        if (vkTarget_) {
+            vkTargetW_ = w;
+            vkTargetH_ = h;
+            spdlog::info("krkrlive2d: created Vulkan target {}x{}", w, h);
+        }
+    }
+
+    static void MaterializeCb(void *opaque, tTJSNI_BaseLayer *layer) {
+        auto *self = static_cast<CubismLive2DModel *>(opaque);
+        if (self && layer) self->MaterializeLayer(layer);
+    }
+
+    void MaterializeLayer(tTJSNI_BaseLayer *layer) {
+        if (!vkTarget_ || !layer) return;
+        auto *backend = krkrsdl3::TVPGetRenderBackend();
+        if (!backend) return;
+        krkrsdl3::tTVPCompositorLock lock;
+        Live2DVk::WaitPresentIdle();
+        Live2DVk::WaitQueueIdle();
+        int pitch = 0;
+        uint8_t *src = backend->LockTarget(vkTarget_, pitch);
+        if (!src) return;
+        tjs_int lw = layer->GetImageWidth();
+        tjs_int lh = layer->GetImageHeight();
+        if (lw <= 0 || lh <= 0) {
+            layer->SetImageSize(vkTargetW_, vkTargetH_);
+            lw = layer->GetImageWidth();
+            lh = layer->GetImageHeight();
+        }
+        const int copyW = std::min(vkTargetW_, (int)lw);
+        const int copyH = std::min(vkTargetH_, (int)lh);
+        uint8_t *dst = (uint8_t *)layer->GetMainImagePixelBufferForWrite();
+        const int dstPitch = layer->GetMainImagePixelBufferPitch();
+        if (dst && dstPitch > 0 && pitch > 0 && copyW > 0 && copyH > 0) {
+            for (int y = 0; y < copyH; ++y)
+                std::memcpy(dst + (size_t)y * dstPitch, src + (size_t)y * pitch,
+                            (size_t)copyW * 4);
+        }
+        backend->UnlockTarget(vkTarget_);
+        layer->SetImageModified(true);
+        tTVPRect rc(0, 0, copyW, copyH);
+        layer->Update(rc);
+    }
+
+    bool UpdateVulkan() {
+        if (!loaded_ || !GetModel() || !useVulkan_) return false;
+        const auto tStart = std::chrono::steady_clock::now();
+        auto now = tStart;
+        float dt = 0.016f;
+        if (lastUpdateTime_.time_since_epoch().count() > 0) {
+            dt = std::chrono::duration<float>(now - lastUpdateTime_).count();
+            constexpr float kMinFrameInterval = 0.015f;
+            if (dt < kMinFrameInterval)
+                return false;
+            if (dt > 0.1f) dt = 0.1f;
+        }
+        lastUpdateTime_ = now;
+
+        GetModel()->LoadParameters();
+        if (_motionManager && _motionManager->IsFinished() && !motions_.empty()) {
+            auto it = motions_.begin();
+            _motionManager->StartMotionPriority(it->second, false, 1);
+        }
+        if (_motionManager) _motionManager->UpdateMotion(GetModel(), dt);
+        GetModel()->SaveParameters();
+        if (_eyeBlink) _eyeBlink->UpdateParameters(GetModel(), dt);
+        GetModel()->Update();
+        UpdateMosaicPartOpacity();
+
+        int canvasW = (int)GetModel()->GetCanvasWidthPixel();
+        int canvasH = (int)GetModel()->GetCanvasHeightPixel();
+        if (canvasW <= 0) canvasW = 1920;
+        if (canvasH <= 0) canvasH = 1080;
+
+        tTJSNI_BaseLayer *layer = ResolveBaseLayer(KrkrGLES_GetRegisteredLayer());
+        tTJSNI_BaseLayer *bindLayer = nullptr;
+        if (layer) {
+            bindLayer = layer->FindVisibleAliasLayer();
+            if (!bindLayer) bindLayer = layer;
+        }
+        // GPU 合成器要求 GpuSource 纹理尺寸与图层 MainImage 一致，否则会回退采样
+        // 图层自己的 CPU 纹理（没有新像素 → Live2D 不显示）。因此优先用图层尺寸
+        // 作为渲染目标尺寸；图层还没有尺寸时按模型 canvas 尺寸并设置图层尺寸。
+        int targetW = canvasW, targetH = canvasH;
+        bool setLayerSize = false;
+        if (bindLayer) {
+            const int lw = (int)bindLayer->GetImageWidth();
+            const int lh = (int)bindLayer->GetImageHeight();
+            if (lw <= 0 || lh <= 0) {
+                setLayerSize = true;
+            } else {
+                if (lw != canvasW || lh != canvasH) {
+                    static bool sWarned = false;
+                    if (!sWarned) {
+                        sWarned = true;
+                        spdlog::warn("krkrlive2d: layer image {}x{} differs from canvas {}x{} (rendering at layer size)",
+                                     lw, lh, canvasW, canvasH);
+                    }
+                }
+                targetW = lw;
+                targetH = lh;
+            }
+        }
+        EnsureVulkanTarget(targetW, targetH);
+        if (!vkTarget_) return false;
+
+        auto *backend = krkrsdl3::TVPGetRenderBackend();
+        if (!backend) return false;
+        krkrsdl3::tTVPCompositorLock lock;
+        Live2DVk::WaitPresentIdle();
+        krkrsdl3::TVPTargetVulkanInfo tinfo{};
+        if (!backend->GetTargetVulkanInfo(vkTarget_, &tinfo) ||
+            !tinfo.image || !tinfo.imageView)
+            return false;
+        Rendering::CubismRenderer_Vulkan::SetRenderTarget(
+            (VkImage)tinfo.image, (VkImageView)tinfo.imageView,
+            (VkFormat)tinfo.format, VkExtent2D{(uint32_t)targetW, (uint32_t)targetH});
+
+        auto *renderer = GetRenderer<Rendering::CubismRenderer_Vulkan>();
+        if (!renderer) return false;
+        UpdateProjection(targetW, targetH);
+        renderer->SetMvpMatrix(&projMatrix_);
+        renderer->DrawModel();
+
+        // 把渲染完成的引擎 Target 绑定到图层 GPU 源（零回读）
+        if (bindLayer) {
+            void *tex = backend->GetTargetTexture(vkTarget_);
+            if (tex) {
+                if (setLayerSize)
+                    bindLayer->SetImageSize(targetW, targetH);
+                gpuSource_.SetMaterialize(&CubismLive2DModel::MaterializeCb, this);
+                gpuSource_.Attach(bindLayer);
+                gpuSource_.SetFlipY(false);
+                gpuSource_.SetTexture(tex, targetW, targetH);
+                bindLayer->SetImageModified(true);
+                tTVPRect rc(0, 0, targetW, targetH);
+                bindLayer->Update(rc);
+                if (!vkLogged_) {
+                    vkLogged_ = true;
+                    spdlog::info("krkrlive2d: Vulkan direct render active (target {}x{} layer={} gray={} engineTex={})",
+                                 targetW, targetH, (void *)bindLayer,
+                                 (void *)backend->GetTargetTexture(vkTarget_), tex);
+                }
+            }
+        } else if (!vkLogged_) {
+            vkLogged_ = true;
+            spdlog::warn("krkrlive2d: Vulkan render target ready but no registered layer yet");
+        }
+        L2DPerfOnDraw(tStart, std::chrono::steady_clock::now(), 0.0, -1.0);
+        return true;
+    }
+
+    bool UpdateAndDrawVulkan() {
+        if (!loaded_ || !GetModel()) return false;
+        return UpdateVulkan();
     }
 
     void MarkScriptDriven(std::chrono::steady_clock::time_point now) {
@@ -698,7 +968,7 @@ public:
         return ContinuousUpdate(savedFBO, savedVP);
     }
 
-    void UpdateProjection() {
+    void UpdateProjection(int targetW = 0, int targetH = 0) {
         CubismMatrix44 proj;
         proj.LoadIdentity();
 
@@ -709,7 +979,16 @@ public:
                 // _modelMatrix SetHeight(2.0) maps model to NDC height [-1,1],
                 // width to [-cw/ch, cw/ch]. FBO aspect matches model aspect,
                 // so scale X by ch/cw to fit width into [-1,1].
-                proj.Scale(ch / cw, 1.0f);
+                float sx = 1.0f;
+                // 目标尺寸（图层 Image 尺寸）与模型 canvas 比例不同时按比例修正，
+                // 保持像素为正方形（通常两者都是 1920x1080）。
+                if (targetW > 0 && targetH > 0) {
+                    const float canvasAspect = cw / ch;
+                    const float targetAspect = (float)targetW / (float)targetH;
+                    if (std::fabs(targetAspect - canvasAspect) > 1e-4f)
+                        sx = canvasAspect / targetAspect;
+                }
+                proj.Scale((ch / cw) * sx, 1.0f);
             }
             proj.MultiplyByMatrix(_modelMatrix);
         }
@@ -1339,6 +1618,13 @@ private:
     }
 
     bool loaded_ = false;
+    bool useVulkan_ = false;
+    bool vkLogged_ = false;
+    void *vkTarget_ = nullptr;
+    int vkTargetW_ = 0;
+    int vkTargetH_ = 0;
+    std::vector<CubismImageVulkan> vkTextures_;
+    tTVPLayerGPUSource gpuSource_;
     int renderWidth_ = 1920;
     int renderHeight_ = 1080;
     std::string baseName_;
@@ -1383,31 +1669,43 @@ private:
 class Live2DContinuousCallback : public tTVPContinuousEventCallbackIntf {
 public:
     void OnContinuousCallback(tjs_uint64 /*tick*/) override {
-        Live2DGL::Scope glScope;
-        bool anyActive = false;
-        iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
-
-        GLint savedFBO = 0;
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
-        GLint savedVP[4];
-        glGetIntegerv(GL_VIEWPORT, savedVP);
-
         const auto now = std::chrono::steady_clock::now();
         ++g_l2dPerf.cbCalls;
+
+        bool anyActive = false, anyGl = false;
         for (auto *m : g_activeModels) {
             if (m && m->IsLoaded()) {
                 anyActive = true;
-                // 脚本每帧通过 drawAffine -> model.render() 驱动时，连续回调不再重复渲染/拷贝。
-                if (m->IsScriptDrivenActive(now)) { ++g_l2dPerf.scriptSkip; continue; }
-                if (m->ContinuousUpdate(savedFBO, savedVP)) {
-                    if (layer && g_live2dRenderTarget.fbo) {
-                        const auto tp0 = std::chrono::steady_clock::now();
-                        Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
-                                                g_live2dRenderTarget.tex,
-                                                g_live2dRenderTarget.width,
-                                                g_live2dRenderTarget.height, layer);
-                        L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
-                    }
+                if (!m->UsesVulkan()) anyGl = true;
+            }
+        }
+
+        std::unique_ptr<Live2DGL::Scope> glScope;
+        GLint savedFBO = 0;
+        GLint savedVP[4] = {0, 0, 0, 0};
+        if (anyGl) {
+            glScope = std::make_unique<Live2DGL::Scope>();
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+            glGetIntegerv(GL_VIEWPORT, savedVP);
+        }
+        iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
+
+        for (auto *m : g_activeModels) {
+            if (!m || !m->IsLoaded()) continue;
+            // 脚本每帧通过 drawAffine -> model.render() 驱动时，连续回调不再重复渲染/拷贝。
+            if (m->IsScriptDrivenActive(now)) { ++g_l2dPerf.scriptSkip; continue; }
+            if (m->UsesVulkan()) {
+                m->UpdateVulkan();
+                continue;
+            }
+            if (m->ContinuousUpdate(savedFBO, savedVP)) {
+                if (layer && g_live2dRenderTarget.fbo) {
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
+                                            g_live2dRenderTarget.tex,
+                                            g_live2dRenderTarget.width,
+                                            g_live2dRenderTarget.height, layer);
+                    L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
                 }
             }
         }
@@ -1418,12 +1716,15 @@ public:
         }
     }
 };
-
 static Live2DContinuousCallback g_live2dContinuousCb;
 static bool g_continuousHookRegistered = false;
 
 static void Live2DPostDrawHook() {
     if (KrkrGLES_GetRegisteredLayer()) return;
+    bool anyGl = false;
+    for (auto *m : g_activeModels)
+        if (m && m->IsLoaded() && !m->UsesVulkan()) { anyGl = true; break; }
+    if (!anyGl) return;
 
     GLint curFBO = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &curFBO);
@@ -1431,7 +1732,7 @@ static void Live2DPostDrawHook() {
     glGetIntegerv(GL_VIEWPORT, vp);
 
     for (auto *m : g_activeModels) {
-        if (m && m->IsLoaded()) {
+        if (m && m->IsLoaded() && !m->UsesVulkan()) {
             m->BlitOverlay(curFBO, vp);
         }
     }
@@ -1544,7 +1845,6 @@ public:
     static tjs_error loadCb(tTJSVariant *r, tjs_int n, tTJSVariant **p, Live2DModel *s) {
         if (!s) return TJS_S_OK;
         if (n <= 0 || !p) { if (r) *r = false; return TJS_S_OK; }
-        Live2DGL::Scope glScope;
 
         ttstr storagePath = ToTTStr(*p[0]);
         s->storage_ = storagePath;
@@ -1591,24 +1891,36 @@ public:
     }
 
     static tjs_error renderCb(tTJSVariant *r, tjs_int, tTJSVariant **, Live2DModel *s) {
-        Live2DGL::Scope glScope;
         if (s && s->cubismModel_ && s->cubismModel_->IsLoaded()) {
-            s->cubismModel_->MarkScriptDriven(std::chrono::steady_clock::now());
+            const auto now = std::chrono::steady_clock::now();
+            s->cubismModel_->MarkScriptDriven(now);
+            const bool useVk = s->cubismModel_->UsesVulkan();
+            std::unique_ptr<Live2DGL::Scope> glScope;
             GLint savedFBO = 0;
-            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
-            GLint savedVP[4];
-            glGetIntegerv(GL_VIEWPORT, savedVP);
+            GLint savedVP[4] = {0, 0, 0, 0};
+            if (!useVk) {
+                glScope = std::make_unique<Live2DGL::Scope>();
+                glGetIntegerv(GL_FRAMEBUFFER_BINDING, &savedFBO);
+                glGetIntegerv(GL_VIEWPORT, savedVP);
+            }
             g_l2dInScriptRender = true;
-            const bool drew = s->cubismModel_->UpdateAndDraw(savedFBO, savedVP);
+            bool drew = false;
+            if (useVk) {
+                drew = s->cubismModel_->UpdateAndDrawVulkan();
+            } else {
+                drew = s->cubismModel_->UpdateAndDraw(savedFBO, savedVP);
+            }
             g_l2dInScriptRender = false;
-            iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
-            if (drew && layer && g_live2dRenderTarget.fbo) {
-                const auto tp0 = std::chrono::steady_clock::now();
-                Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
-                                        g_live2dRenderTarget.tex,
-                                        g_live2dRenderTarget.width,
-                                        g_live2dRenderTarget.height, layer);
-                L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
+            if (!useVk && drew) {
+                iTJSDispatch2 *layer = KrkrGLES_GetRegisteredLayer();
+                if (layer && g_live2dRenderTarget.fbo) {
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    Live2DReadbackAfterDraw(g_live2dRenderTarget.fbo,
+                                            g_live2dRenderTarget.tex,
+                                            g_live2dRenderTarget.width,
+                                            g_live2dRenderTarget.height, layer);
+                    L2DPerfPost(L2DMillis(tp0, std::chrono::steady_clock::now()));
+                }
             }
             L2DPerfReport(std::chrono::steady_clock::now());
         }
@@ -2154,4 +2466,7 @@ extern "C" void TVPRegisterKrkrLive2DPluginAnchor() {}
 extern "C" void TVPShutdownLive2D()
 {
     Live2DShutdown();
+    Live2DVk::Shutdown();
+    if (CubismFramework::IsInitialized())
+        CubismFramework::Dispose();
 }

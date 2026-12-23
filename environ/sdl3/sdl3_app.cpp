@@ -25,6 +25,8 @@ static void StopPresentThread();
 // 自身 NRO 路径（argv[0]），退出时用于回退到 vnrun 前端
 static std::string g_switch_self_path;
 extern "C" void SwitchReturnToFrontend(const char *self_path);
+#endif
+#if defined(_KRKRSDL3_SWITCH) || defined(__linux__)
 extern "C" void TVPShutdownLive2D();
 #endif
 #ifdef _KRKRSDL3_EMSCRIPTEN
@@ -305,7 +307,7 @@ static bool TVPInitRenderBackend()
         appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
         appInfo.pEngineName = "krkrsdl3";
         appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-        appInfo.apiVersion = VK_API_VERSION_1_0;
+        appInfo.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         createInfo.pApplicationInfo = &appInfo;
@@ -2419,10 +2421,10 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
         Application = NULL;
     }
     SDL_Log("[EXIT] application destroyed");
-#ifdef _KRKRSDL3_SWITCH
-    // 脚本引擎销毁后 Live2D 模型/纹理已释放：停掉后台读回线程并销毁插件 EGL
-    // 上下文，避免退出阶段静态析构时还在无上下文的线程里调用 GL / egl，
-    // 导致 Switch 报错退出。
+#if defined(_KRKRSDL3_SWITCH) || defined(__linux__)
+    // 脚本引擎销毁后 Live2D 模型/纹理已释放：停掉后台读回线程 / 释放 Vulkan
+    // 管线缓存与命令池 / 销毁插件 EGL 上下文，避免退出阶段静态析构时还在
+    // 无上下文的线程里调用 GL / egl 或使用已销毁的 Vulkan 设备。
     TVPShutdownLive2D();
     SDL_Log("[EXIT] live2d shutdown done");
 #endif
@@ -2452,6 +2454,8 @@ void SDL_AppQuit(void* appstate, SDL_AppResult result)
     // 全部 SDL/GPU/音频销毁完成后，把 loader 的下一个 NRO 指回 vnrun。
     SwitchReturnToFrontend(g_switch_self_path.c_str());
     SDL_Log("[EXIT] return-to-frontend requested");
+    fprintf(stderr, "[EXIT] AppQuit done, returning from main\n");
+    fflush(stderr);
 #endif
 }
 

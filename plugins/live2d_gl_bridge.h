@@ -3,6 +3,8 @@
 // 自己的 EGL surfaceless ES3 上下文；GL 后端则复用引擎上下文。
 #pragma once
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace Live2DGL
 {
@@ -55,6 +57,16 @@ unsigned int Live2DCreateExternalFBOTexture(int width, int height);
 void Live2DDestroyExternalFBOTexture();
 // 外部 GL 即将写入共享纹理前调用（等待后端此前采样完成）。
 void Live2DWaitExternalTextureIdle();
+
+// 平台无关的 CPU 解码结果（Vulkan/GL 两条路径共用同一套 BC7/ETC2/PNG 解码）
+struct Live2DDecodedTexture
+{
+    int width = 0;
+    int height = 0;
+    std::vector<std::vector<uint8_t>> mips; // RGBA8，自上而下
+};
+bool Live2DDecodeKtxRGBA(const uint8_t *data, std::size_t dataSize, Live2DDecodedTexture *out);
+bool Live2DDecodePngRGBA(const uint8_t *data, std::size_t dataSize, Live2DDecodedTexture *out);
 
 // KTX/PNG 纹理加载（返回当前 GL 上下文里的 GL 纹理 id；失败返回 0）。
 extern "C" unsigned int LoadKtxTexture(const unsigned char *data, std::size_t dataSize);

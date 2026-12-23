@@ -816,6 +816,127 @@ extern "C" GLuint LoadPngTexture(const uint8_t *data, size_t dataSize) {
     return tex;
 }
 
+bool Live2DDecodeKtxRGBA(const uint8_t *data, size_t dataSize, Live2DDecodedTexture *out)
+{
+    if (!data || !out || dataSize < sizeof(KtxHeader)) return false;
+    out->mips.clear();
+    out->width = out->height = 0;
+    const KtxHeader *hdr = reinterpret_cast<const KtxHeader *>(data);
+    static const uint8_t KTX_MAGIC[12] = {
+        0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
+    };
+    if (std::memcmp(hdr->identifier, KTX_MAGIC, 12) != 0) return false;
+    const uint8_t *ptr = data + sizeof(KtxHeader) + hdr->bytesOfKeyValueData;
+    uint32_t w = hdr->pixelWidth, h = hdr->pixelHeight;
+    uint32_t levels = hdr->numberOfMipmapLevels ? hdr->numberOfMipmapLevels : 1;
+    out->width = (int)w;
+    out->height = (int)h;
+    const bool compressed = (hdr->glType == 0 && hdr->glFormat == 0);
+    const bool isBptc = compressed && hdr->glInternalFormat == 0x8E8C;
+    const bool isEtc2 = compressed && (hdr->glInternalFormat == 0x9274 ||
+                                       hdr->glInternalFormat == 0x9278 ||
+                                       hdr->glInternalFormat == 0x9275 ||
+                                       hdr->glInternalFormat == 0x9279 ||
+                                       hdr->glInternalFormat == 0x9276 ||
+                                       hdr->glInternalFormat == 0x9277);
+    const bool isEtc2Alpha = isEtc2 && (hdr->glInternalFormat == 0x9278 ||
+                                        hdr->glInternalFormat == 0x9279);
+    const bool isRawRgba = !compressed && hdr->glFormat == 0x1908 &&
+                           hdr->glType == 0x1401;
+    if (!isBptc && !isEtc2 && !isRawRgba) return false;
+
+    uint32_t mw = w, mh = h;
+    for (uint32_t level = 0; level < levels; ++level)
+    {
+        if (ptr + 4 > data + dataSize) break;
+        uint32_t imageSize = 0;
+        std::memcpy(&imageSize, ptr, 4);
+        ptr += 4;
+        if (imageSize > (uint32_t)(data + dataSize - ptr)) return false;
+
+        std::vector<uint8_t> decoded;
+        bool ok = false;
+        if (isBptc)
+            ok = DecodeBPTC_RGBA(ptr, imageSize, mw, mh, decoded);
+        else if (isEtc2)
+            ok = isEtc2Alpha ? DecodeETC2RGBA(ptr, imageSize, mw, mh, decoded)
+                             : DecodeETC2RGB(ptr, imageSize, mw, mh, decoded);
+        else
+        {
+            const size_t need = (size_t)mw * (size_t)mh * 4;
+            if (imageSize >= need)
+            {
+                decoded.assign(ptr, ptr + need);
+                ok = true;
+            }
+        }
+        if (!ok || decoded.empty()) return false;
+        out->mips.push_back(std::move(decoded));
+        ptr += (imageSize + 3u) & ~3u;
+        mw = (mw > 1) ? mw / 2 : 1;
+        mh = (mh > 1) ? mh / 2 : 1;
+    }
+    return !out->mips.empty();
+}
+
+bool Live2DDecodePngRGBA(const uint8_t *data, size_t dataSize, Live2DDecodedTexture *out)
+{
+    if (!data || !out || dataSize < 8 || png_sig_cmp(data, 0, 8) != 0) return false;
+    out->mips.clear();
+    out->width = out->height = 0;
+
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return false; }
+
+    std::vector<uint8_t> pixels;
+    uint32_t w = 0, h = 0;
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+
+    PngMemReader reader{data, dataSize, 0};
+    png_set_read_fn(png, &reader, pngReadMemory);
+    png_read_info(png, info);
+    w = png_get_image_width(png, info);
+    h = png_get_image_height(png, info);
+    png_byte colorType = png_get_color_type(png, info);
+    png_byte bitDepth  = png_get_bit_depth(png, info);
+
+    if (bitDepth == 16) png_set_strip_16(png);
+    if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY ||
+        colorType == PNG_COLOR_TYPE_PALETTE)
+        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(png);
+    png_read_update_info(png, info);
+
+    size_t rowBytes = png_get_rowbytes(png, info);
+    if (rowBytes < (size_t)w * 4) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+    pixels.resize(rowBytes * h);
+    std::vector<png_bytep> rows(h);
+    for (uint32_t y = 0; y < h; ++y) rows[y] = pixels.data() + y * rowBytes;
+    png_read_image(png, rows.data());
+    png_destroy_read_struct(&png, &info, nullptr);
+
+    // 紧密打包成 RGBA8
+    std::vector<uint8_t> dst((size_t)w * h * 4);
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(dst.data() + (size_t)y * w * 4, pixels.data() + (size_t)y * rowBytes, (size_t)w * 4);
+    out->width = (int)w;
+    out->height = (int)h;
+    out->mips.push_back(std::move(dst));
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Registered Layer（Live2DDevice 捕获的 TJS Layer 对象）
 // ---------------------------------------------------------------------------

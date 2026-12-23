@@ -84,7 +84,7 @@ bool SwitchCreateVulkanInstance(VkInstance* out_instance)
     app_info.pEngineName = "krkrsdl3";
     app_info.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     // NVK 目前只保证 1.0 可用
-    app_info.apiVersion = VK_API_VERSION_1_0;
+    app_info.apiVersion = VK_API_VERSION_1_3;
 
     // 只开 VI surface：NVK 没有 KHR_surface 之外的其他平台扩展
     const char* extensions[] = {

@@ -168,15 +168,34 @@ extern "C" void userAppExit(void)
 // 与其它内核一致的 libnx 退出清理：按依赖顺序释放服务，保留 socket 到最后
 // 以便 nxlink 日志连接一直可用；替代 libnx 默认 __appExit（默认路径不保证
 // 全部服务退出，Switch 可能报"软件出错"而不是干净返回）。
+// libnx 默认 __appExit 里关闭默认窗口/VI 层的钩子（default_window.o 提供）
+extern "C" void __nx_win_exit(void);
+
 extern "C" void __appExit(void)
 {
+    // nxlink 连接在 socketExit 之前保持打开，便于看到完整退出阶段日志
+    fprintf(stderr, "[EXIT] __appExit begin\n");
+    fflush(stderr);
     if (g_vn_romfs_ok) { romfsExit(); g_vn_romfs_ok = 0; }
+    fprintf(stderr, "[EXIT] __appExit romfs ok\n");
+    fflush(stderr);
+    __nx_win_exit();
+    fprintf(stderr, "[EXIT] __appExit nx_win_exit ok\n");
+    fflush(stderr);
     fsdevUnmountAll();
+    fprintf(stderr, "[EXIT] __appExit unmount ok\n");
+    fflush(stderr);
     fsExit();
     timeExit();
+    fprintf(stderr, "[EXIT] __appExit fs/time ok\n");
+    fflush(stderr);
     hidExit();
     appletExit();
+    fprintf(stderr, "[EXIT] __appExit hid/applet ok\n");
+    fflush(stderr);
     smExit();
+    fprintf(stderr, "[EXIT] __appExit sm ok\n");
+    fflush(stderr);
     socketExit();
 }
 
@@ -190,7 +209,11 @@ static int krkr_file_is_regular(const char *p)
 
 extern "C" void SwitchReturnToFrontend(const char *self_path)
 {
-    if (!envHasNextLoad())
+    const int has_next = envHasNextLoad() ? 1 : 0;
+    fprintf(stderr, "[EXIT] return-to-frontend self=%s hasNextLoad=%d\n",
+            self_path ? self_path : "(null)", has_next);
+    fflush(stderr);
+    if (!has_next)
         return;
     char dir[640];
     dir[0] = 0;
@@ -267,7 +290,9 @@ extern "C" void SwitchReturnToFrontend(const char *self_path)
         return;
     char args[900];
     snprintf(args, sizeof(args), "\"%s\"", front);
-    envSetNextLoad(front, args);
+    Result rc = envSetNextLoad(front, args);
+    fprintf(stderr, "[EXIT] envSetNextLoad(%s) rc=0x%08x\n", front, (unsigned)rc);
+    fflush(stderr);
 }
 
 struct NxFingerPoint {

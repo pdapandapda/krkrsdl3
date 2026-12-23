@@ -80,6 +80,28 @@ struct TVPExternalTextureDesc
 };
 
 //---------------------------------------------------------------------------
+// 原生 Vulkan 互操作信息（供插件把 GPU 渲染结果零回读交给引擎合成器）
+struct TVPVulkanInterop
+{
+    void* instance = nullptr;
+    void* physicalDevice = nullptr;
+    void* device = nullptr;
+    void* queue = nullptr;
+    uint32_t queueFamily = 0;
+    bool dynamicRendering = false;
+    bool extendedDynamicState = false;
+};
+
+// 引擎离屏 Target 的原生 Vulkan 图像信息（格式固定 RGBA8，布局 GENERAL）
+struct TVPTargetVulkanInfo
+{
+    void* image = nullptr;
+    void* imageView = nullptr;
+    int width = 0;
+    int height = 0;
+    int format = 0; // VkFormat
+};
+
 class iTVPRenderBackend
 {
 public:
@@ -89,6 +111,17 @@ public:
     virtual const char* GetName() const = 0;
     // 是否硬件加速（用于日志与信息展示）
     virtual bool IsHardware() const { return false; }
+
+    // ---- 原生 Vulkan 互操作（仅 Vulkan 后端实现；其它后端返回 false）----
+    virtual bool GetVulkanInterop(TVPVulkanInterop* out) { (void)out; return false; }
+    virtual bool GetTargetVulkanInfo(void* target, TVPTargetVulkanInfo* out)
+    {
+        (void)target; (void)out;
+        return false;
+    }
+    // 外部（同 VkDevice 同队列）即将写入引擎 Target 前调用：等此前所有引擎
+    // 帧对它的采样/呈现完成（只等上一帧栅栏，不阻塞呈现线程的满队列等待）。
+    virtual void WaitPresentIdleForExternal() {}
 
     // ---- 帧控制（由 TVPRenderOnce 统一调度）----
     // 呈现在不持合成器锁时先调用：后端可在此等上一帧 GPU 完成/栅栏，

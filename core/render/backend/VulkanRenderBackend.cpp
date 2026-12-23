@@ -319,6 +319,10 @@ public:
                   float u1,
                   float v1) override;
 
+    bool GetVulkanInterop(TVPVulkanInterop* out) override;
+    bool GetTargetVulkanInfo(void* target, TVPTargetVulkanInfo* out) override;
+    void WaitPresentIdleForExternal() override;
+
 private:
     void applyEmoteBlend(int mode, const float* uniformColor);
     void applyRMBlend(int method, float opacity, const float* uniformColor);
@@ -455,6 +459,9 @@ private:
     VkSemaphore meshDone_ = VK_NULL_HANDLE;
     int lastWidth_ = 0, lastHeight_ = 0;
     bool vsync_ = true;
+    // 设备启用的 Vulkan 1.3/扩展能力（供 Live2D Vulkan 渲染器直接使用）
+    bool hasDynamicRendering_ = false;
+    bool hasExtendedDynamicState_ = false;
 
     // 2D 网格管线（惰性创建）
     VkRenderPass meshClearPass_ = VK_NULL_HANDLE; // loadOp CLEAR
@@ -822,6 +829,14 @@ bool VulkanRenderBackend::CreateDeviceAndQueues()
         deviceExtList.push_back("VK_KHR_external_semaphore");
     if (hasExternalSemFd)
         deviceExtList.push_back("VK_KHR_external_semaphore_fd");
+    // Live2D 插件使用动态渲染（vkCmdBeginRendering）与动态剔除状态把
+    // Cubism 直接画进引擎的 VkImage；两者都可用时才由插件走 Vulkan 零回读路径。
+    const bool hasDynamicRendering = hasExt("VK_KHR_dynamic_rendering");
+    const bool hasExtDynamicState = hasExt("VK_EXT_extended_dynamic_state");
+    if (hasDynamicRendering)
+        deviceExtList.push_back("VK_KHR_dynamic_rendering");
+    if (hasExtDynamicState)
+        deviceExtList.push_back("VK_EXT_extended_dynamic_state");
 
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -830,7 +845,33 @@ bool VulkanRenderBackend::CreateDeviceAndQueues()
     deviceInfo.enabledExtensionCount = (uint32_t)deviceExtList.size();
     deviceInfo.ppEnabledExtensionNames = deviceExtList.data();
 
-    if (!CheckVkResult(vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_), "CreateDevice"))
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extDynStateFeatures{};
+    extDynStateFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+    extDynStateFeatures.extendedDynamicState = VK_TRUE;
+    VkPhysicalDeviceDynamicRenderingFeatures dynRenderingFeatures{};
+    dynRenderingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dynRenderingFeatures.dynamicRendering = VK_TRUE;
+    if (hasDynamicRendering)
+    {
+        if (hasExtDynamicState)
+            dynRenderingFeatures.pNext = &extDynStateFeatures;
+        deviceInfo.pNext = &dynRenderingFeatures;
+    }
+
+    VkResult devRes = vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_);
+    if (devRes != VK_SUCCESS && hasDynamicRendering)
+    {
+        // 某些旧驱动可能不认 1.3 特性结构：退回普通设备创建（Live2D 走 GL/回读）
+        deviceInfo.pNext = nullptr;
+        devRes = vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_);
+        hasDynamicRendering_ = false;
+    }
+    else
+    {
+        hasDynamicRendering_ = hasDynamicRendering && (devRes == VK_SUCCESS);
+    }
+    hasExtendedDynamicState_ = hasExtDynamicState && (devRes == VK_SUCCESS);
+    if (!CheckVkResult(devRes, "CreateDevice"))
         return false;
 
     vkGetDeviceQueue(device_, graphicsFamily_, 0, &graphicsQueue_);
@@ -2784,6 +2825,55 @@ bool VulkanRenderBackend::EnsureLayerPipelines()
 //---------------------------------------------------------------------------
 // 目标（离屏）
 //---------------------------------------------------------------------------
+bool VulkanRenderBackend::GetVulkanInterop(TVPVulkanInterop* out)
+{
+    if (!out || !initialized_ || device_ == VK_NULL_HANDLE)
+        return false;
+    out->instance = instance_;
+    out->physicalDevice = physicalDevice_;
+    out->device = device_;
+    out->queue = graphicsQueue_;
+    out->queueFamily = graphicsFamily_;
+    out->dynamicRendering = hasDynamicRendering_;
+    out->extendedDynamicState = hasExtendedDynamicState_;
+    return true;
+}
+
+bool VulkanRenderBackend::GetTargetVulkanInfo(void* handle, TVPTargetVulkanInfo* out)
+{
+    if (!out || !initialized_)
+        return false;
+    Target* t = FindTarget(handle);
+    if (!t || t->image == VK_NULL_HANDLE || t->view == VK_NULL_HANDLE)
+        return false;
+    out->image = (void*)t->image;
+    out->imageView = (void*)t->view;
+    out->width = t->width;
+    out->height = t->height;
+    out->format = (int)VK_FORMAT_R8G8B8A8_UNORM;
+    return true;
+}
+
+void VulkanRenderBackend::WaitPresentIdleForExternal()
+{
+    if (!initialized_)
+        return;
+    if (frameFence_ != VK_NULL_HANDLE)
+        vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, 500000000ull);
+    // 若仍有已提交未随窗口帧等待的 mesh 提交，也一并确认其完成
+    if (meshFence_ != VK_NULL_HANDLE && meshInFlight_)
+    {
+        vkWaitForFences(device_, 1, &meshFence_, VK_TRUE, 500000000ull);
+        meshInFlight_ = false;
+        meshSlots_[meshSlot_].inFlight = false;
+        meshSlots_[meshSlot_].sampledImages.clear();
+        writtenImages_.clear();
+        sampledImages_.clear();
+        meshVertexCursor_ = 0;
+        meshIndexCursor_ = 0;
+    }
+}
+
 VulkanRenderBackend::Target* VulkanRenderBackend::FindTarget(void* handle) const
 {
     // O(1)：同 FindTexture，句柄即 Target*，索引负责归属校验。
