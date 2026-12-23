@@ -475,8 +475,21 @@ static void InitSwitchFileLog()
 }
 #endif
 
+/* VN_DEBUG exported by vnrun: 1 = all diagnostics (vnrun-debug), 0 = quiet
+   (clean vnrun: only warnings/errors).  Standalone runs keep SDL defaults. */
+static void ApplyVnDebugLogLevel()
+{
+    const char *vnd = std::getenv("VN_DEBUG");
+    if (!vnd || !*vnd) return;
+    if (std::atoi(vnd) != 0)
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
+    else
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_WARN);
+}
+
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
+    ApplyVnDebugLogLevel();
 #ifdef _KRKRSDL3_SWITCH
     // 日志文件默认关闭：SD 卡写入很贵（实测逐行落盘能把一个逻辑帧拖到十几秒，
     // 改为缓冲后每帧仍有固定开销），而正常游玩根本不需要它。
