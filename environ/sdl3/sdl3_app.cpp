@@ -876,6 +876,41 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     return SDL_APP_CONTINUE;
 }
 
+// 关闭确认后的“继续下一步”自动点击：
+// 游戏在关闭窗口确认框点 YES 后，会进入自己的退场黑屏/等待流程，其中部分等待
+// （KAG 的 canskip 等待或异步 close 流程）在 Linux/Switch 上需要再点一下才会推进。
+// 引擎只在「onCloseQuery 已被拒绝一次（确认框已弹出）」之后，等待用户再点一次
+// 确认按钮，然后自动补发几次轻量点击推进后续步骤。不拦截/不修改 askYesNo 本身，
+// 也不影响存档/读档等其它确认框。
+static uint32_t g_closeQueryRejectedTick = 0;
+static bool g_closeQueryConfirmArmed = false;
+static uint64_t g_autoContinueAt = 0;
+static int g_autoContinueRemaining = 0;
+extern "C" void TVPWindowOnCloseQueryRejected()
+{
+    g_closeQueryRejectedTick = SDL_GetTicks();
+    g_closeQueryConfirmArmed = false;
+    g_autoContinueRemaining = 0;
+}
+static void maybeArmAutoContinueClick()
+{
+    if (!g_closeQueryRejectedTick || g_closeQueryConfirmArmed || g_autoContinueRemaining > 0)
+        return;
+    const uint32_t now = SDL_GetTicks();
+    if (now <= g_closeQueryRejectedTick + 120)
+        return; // 触发关闭确认的那一次点击本身
+    g_closeQueryConfirmArmed = true;
+    g_autoContinueRemaining = 3;
+    g_autoContinueAt = (uint64_t)now + 450;
+}
+
+static void TVPAutoContinueClick()
+{
+    krkrsdl3::KRKR_Trig_MouseMove(2, 2);
+    krkrsdl3::KRKR_Trig_MouseDown(mbLeft, 2, 2);
+    krkrsdl3::KRKR_Trig_MouseUp(mbLeft, 2, 2, true);
+}
+
 #if defined(_KRKRSDL3_ANDROID) || defined(_KRKRSDL3_EMSCRIPTEN) || defined(_KRKRSDL3_IOS) || defined(_KRKRSDL3_SWITCH)
 // 触屏事件机制（Android / WASM / iOS 移动端）
 //
@@ -1873,6 +1908,8 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
                 g_stickCursorVisible.store(true, std::memory_order_relaxed);
             }
 
+            if (down)
+                maybeArmAutoContinueClick();
             if (g_stickCursorVisible)
             {
                 // 点击位置取呈现线程发布的原子坐标（每帧无条件更新），
@@ -2005,6 +2042,7 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event)
         {
             if (event->button.which == SDL_TOUCH_MOUSEID)
                 break;
+            maybeArmAutoContinueClick();
 #if defined(_KRKRSDL3_ANDROID)
             if (event->button.button == SDL_BUTTON_LEFT)
             {
@@ -2267,6 +2305,22 @@ SDL_AppResult SDL_AppIterate(void* appstate)
     static int profFrames = 0;
     const uint64_t profT0 = SDL_GetPerformanceCounter();
 #endif
+    if (g_autoContinueRemaining > 0 && g_closeQueryRejectedTick != 0)
+    {
+        const uint64_t now = SDL_GetTicks();
+        if (now >= g_autoContinueAt)
+        {
+            --g_autoContinueRemaining;
+            g_autoContinueAt = now + 320;
+            // corner click to advance shutdown wait
+            TVPAutoContinueClick();
+            if (g_autoContinueRemaining == 0)
+            {
+                g_closeQueryRejectedTick = 0;
+                g_closeQueryConfirmArmed = false;
+            }
+        }
+    }
     if (!::Application->Run())
         return SDL_APP_SUCCESS;
 #ifdef _KRKRSDL3_SWITCH

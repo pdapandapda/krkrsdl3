@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include "TVPWindow.h"
+extern "C" void TVPWindowOnCloseQueryRejected();
 #include "WindowManager.h"
 #include "TVPMsg.h"
 #include "TVPDebug.h"
@@ -952,7 +953,12 @@ bool TVPWindow::OnCloseQuery()
                 TVPPostEvent(obj, obj, eventname, 0, TVP_EPT_IMMEDIATE, 1, arg);
                 // this event happens immediately
                 // and does not return until done
-                return CanCloseWork; // CanCloseWork is set by the
+                const bool allowed = CanCloseWork;
+                if (!allowed)
+                {
+                    TVPWindowOnCloseQueryRejected();
+                }
+                return allowed; // CanCloseWork is set by the
                 // event handler
             }
         }
