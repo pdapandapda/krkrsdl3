@@ -475,6 +475,25 @@ static void InitSwitchFileLog()
 }
 #endif
 
+static bool Argv0HasDebugTag(int argc, char* argv[])
+{
+    if (argc <= 0 || !argv || !argv[0]) return false;
+    const char *b = argv[0];
+    for (const char *p = argv[0]; *p; ++p)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    for (const char *p = b; *p; ++p) {
+        const char *q = p, *d = "debug";
+        while (*q && *d) {
+            char c = *q;
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != *d) break;
+            ++q; ++d;
+        }
+        if (!*d) return true;
+    }
+    return false;
+}
+
 /* VN_DEBUG exported by vnrun: 1 = all diagnostics (vnrun-debug), 0 = quiet
    (clean vnrun: only warnings/errors).  Standalone runs keep SDL defaults. */
 static void ApplyVnDebugLogLevel()
@@ -489,6 +508,16 @@ static void ApplyVnDebugLogLevel()
 
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
+#ifdef _KRKRSDL3_SWITCH
+    /* NRO 文件名带 debug 后缀（krkr-debug.nro）开启全部诊断日志，
+       普通 krkr.nro 为干净版（仅警告/错误）。 */
+    {
+        int dbg = Argv0HasDebugTag(argc, argv) ? 1 : 0;
+        const char *ev = std::getenv("VN_DEBUG");
+        if (ev && *ev && std::atoi(ev)) dbg = 1;
+        setenv("VN_DEBUG", dbg ? "1" : "0", 1);
+    }
+#endif
     ApplyVnDebugLogLevel();
 #ifdef _KRKRSDL3_SWITCH
     // 日志文件默认关闭：SD 卡写入很贵（实测逐行落盘能把一个逻辑帧拖到十几秒，
