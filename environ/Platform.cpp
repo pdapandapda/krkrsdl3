@@ -17,6 +17,7 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 
 //---------------------------------------------------------------------------
@@ -60,7 +61,16 @@ static tjs_int64 TVPSwitchTotalMemoryMB()
 //---------------------------------------------------------------------------
 void TVPAbortApplication(int code)
 {
+#if defined(__linux__)
+    // 游戏脚本 System.exit()/同步终止走这里：exit() 会跑大量插件/C++ 静态析构，
+    // 在 Linux 上易卡死，且绕过 SDL_AppQuit 导致窗口不销毁。直接 _Exit 结束进程，
+    // 由系统回收窗口/GPU 资源（与 Switch 上 _exit 的处理保持一致）。
+    std::fprintf(stderr, "[EXIT] TVPAbortApplication(%d) -> _Exit\n", code);
+    std::fflush(nullptr);
+    std::_Exit(code);
+#else
     exit(code);
+#endif
 }
 //---------------------------------------------------------------------------
 
