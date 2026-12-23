@@ -1034,6 +1034,9 @@ tTJSNI_WaveSoundBuffer::tTJSNI_WaveSoundBuffer()
     L2BufferEnded = false;
     LastCheckedDecodePos = -1;
     LastCheckedTick = 0;
+    AutoStopActive = false;
+    AutoStopElapsedMs = 0;
+    AutoStopLastTick = 0;
 }
 //---------------------------------------------------------------------------
 tjs_error tTJSNI_WaveSoundBuffer::Construct(tjs_int numparams,
@@ -1790,12 +1793,23 @@ void tTJSNI_WaveSoundBuffer::Play()
 
     StartPlay();
     SetStatus(ssPlay);
+    if (!Looping && InputFormat.SamplesPerSec > 0 && InputFormat.TotalSamples > 0)
+    {
+        AutoStopActive = true;
+        AutoStopElapsedMs = 0;
+        AutoStopLastTick = TVPGetTickCount();
+    }
+    else
+    {
+        AutoStopActive = false;
+    }
 }
 //---------------------------------------------------------------------------
 void tTJSNI_WaveSoundBuffer::Stop()
 {
     // stop playing
     StopPlay();
+    AutoStopActive = false;
 
     // stop decode thread
     ThreadCallbackEnabled = false;
@@ -1839,9 +1853,39 @@ void tTJSNI_WaveSoundBuffer::TimerBeatHandler()
 {
     inherited::TimerBeatHandler();
 
+    // Natural end watchdog for non-looping playback.
+    // The buffered-drain path (FillBuffer -> BufferPlaying=false) can fail to
+    // run again after the last unit is queued (or a backend may not report
+    // drained buffers), leaving Status stuck at ssPlay forever. Advance the
+    // play clock here and finish playback once the nominal duration elapsed.
+    if (AutoStopActive && Status == ssPlay && !Looping && SoundBuffer && Decoder &&
+        InputFormat.SamplesPerSec > 0 && InputFormat.TotalSamples > 0)
+    {
+        const tjs_uint64 now = TVPGetTickCount();
+        if (AutoStopLastTick == 0 || now < AutoStopLastTick)
+            AutoStopLastTick = now;
+        if (!Paused && BufferPlaying)
+            AutoStopElapsedMs += now - AutoStopLastTick;
+        AutoStopLastTick = now;
+
+        const tjs_uint64 totalMs =
+            static_cast<tjs_uint64>(InputFormat.TotalSamples) * 1000ull /
+            static_cast<tjs_uint64>(InputFormat.SamplesPerSec);
+        if (!Paused && AutoStopElapsedMs >= totalMs + TVP_SB_BEAT_INTERVAL)
+        {
+            AutoStopActive = false;
+            StopPlay();
+            ThreadCallbackEnabled = false;
+            DecodeActive.store(false, std::memory_order_release);
+            SetStatusAsync(ssStop);
+            return;
+        }
+    }
+
     // check buffer stopping
     if (Status == ssPlay && !BufferPlaying)
     {
+        AutoStopActive = false;
         // buffer was stopped
         ThreadCallbackEnabled = false;
         DecodeActive.store(false, std::memory_order_release);
@@ -1911,6 +1955,8 @@ void tTJSNI_WaveSoundBuffer::Open(const ttstr& storagename)
 void tTJSNI_WaveSoundBuffer::SetLooping(bool b)
 {
     Looping = b;
+    if (Looping)
+        AutoStopActive = false;
     if (LoopManager)
         LoopManager->SetLooping(Looping);
 }

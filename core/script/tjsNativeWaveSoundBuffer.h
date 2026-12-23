@@ -245,6 +245,13 @@ private:
 
     bool Looping;
 
+    // Watchdog for natural end of non-looping playback.
+    // Some backends never report the buffer as drained; use elapsed play time
+    // (pauses excluded) to transition play -> stop on time.
+    bool AutoStopActive;
+    tjs_uint64 AutoStopElapsedMs;
+    tjs_uint64 AutoStopLastTick;
+
     void Clear();
 
     tjs_uint Decode(void* buffer, tjs_uint bufsamplelen, tTVPWaveSegmentQueue& segments);
