@@ -1561,7 +1561,9 @@ void VulkanRenderBackend::BeginFrame(int winWidth, int winHeight)
 
 void VulkanRenderBackend::DrawWindowTexture(void* handle, float posX, float posY, float width, float height)
 {
-    if (!initialized_ || !swapchain_ || !handle)
+    // BeginFrame 可能因上一帧 GPU 未完成/交换链重建而跳过本帧（frameActive_=false）：
+    // 此时 frameCommandBuffer_ 未处于录制/渲染通道状态，绝不能继续录 vkCmd*。
+    if (!initialized_ || !swapchain_ || !frameActive_ || !handle)
         return;
     Texture* tex = FindTexture(handle);
     if (!tex)
