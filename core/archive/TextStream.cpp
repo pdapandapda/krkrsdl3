@@ -17,6 +17,7 @@
 #include "TVPDebug.h"
 
 #include <zlib.h>
+#include <vector>
 
 /*
         Text stream is used by TJS's Array.save, Dictionary.saveStruct etc.
@@ -692,6 +693,28 @@ class tTVPTextWriteStream : public iTJSTextWriteStream
     tjs_char* CompressionBuffer;
     bool CompressionFailed;
 
+    // 非压缩/非加密模式下，把零碎写入先攒在内存里再整块落盘。
+    // Dictionary.saveStruct / Array.save 会按缩进、键名、"=>"、逗号、值成千上万次
+    // 调用 WriteBuffer；Switch 上 SD 卡每次小写入都走一次系统调用，累积会冻结数秒。
+    static const size_t WRITE_FLUSH_THRESHOLD = 512 * 1024;
+    std::vector<tjs_uint8> PendingWrite;
+
+    void FlushPendingWrite()
+    {
+        if (PendingWrite.empty())
+            return;
+        try
+        {
+            Stream->WriteBuffer(PendingWrite.data(), (tjs_uint)PendingWrite.size());
+        }
+        catch (...)
+        {
+            PendingWrite.clear();
+            throw;
+        }
+        PendingWrite.clear();
+    }
+
 public:
     tTVPTextWriteStream(const ttstr& name, const ttstr& modestr)
     {
@@ -846,7 +869,16 @@ public:
         }
 
         if (Stream)
+        {
+            try
+            {
+                FlushPendingWrite();
+            }
+            catch (...)
+            {
+            }
             delete Stream;
+        }
     }
 
     void WriteI64LE(tjs_uint64 v)
@@ -967,7 +999,11 @@ public:
         }
         else
         {
-            Stream->WriteBuffer(ptr, (tjs_uint)size); // write directly
+            // 合并零碎写入，达阈值再整块写盘
+            const tjs_uint8* p = (const tjs_uint8*)ptr;
+            PendingWrite.insert(PendingWrite.end(), p, p + size);
+            if (PendingWrite.size() >= WRITE_FLUSH_THRESHOLD)
+                FlushPendingWrite();
         }
     }
 
