@@ -12,6 +12,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <chrono>
 
 #include "tjsString.h"
 #include "tjsVariant.h"
@@ -20,6 +21,8 @@
 
 namespace TJS
 {
+double TJSProfEscapeMs = 0;
+long long TJSProfEscapeCalls = 0;
 const tjs_char* TJSNullStrPtr = TJS_N("");
 //---------------------------------------------------------------------------
 tTJSString::tTJSString(const tTJSVariant& val)
@@ -194,51 +197,85 @@ tjs_int tTJSString::printf(const tjs_char* format, ...)
 //---------------------------------------------------------------------------
 tTJSString tTJSString::EscapeC() const
 {
+    auto profT0 = std::chrono::steady_clock::now();
+    TJSProfEscapeCalls++;
     ttstr ret;
     const tjs_char* p = c_str();
+    if (!p || !*p)
+    {
+        TJSProfEscapeMs += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - profT0)
+                               .count();
+        return ret;
+    }
+    // 一次性分配足够缓冲再从前往后填充：最坏情况每个输入字符变成 4 个字符的 \xHH，
+    // 原来逐字符 ret += 会导致每次 realloc + 拷贝，saveStruct 成千上万次调用时是热点。
+    const size_t srclen = TJS_strlen(p);
+    tjs_char* out = ret.AllocBuffer((tjs_uint)(srclen * 4 + 1));
+    tjs_char* q = out;
     bool hexflag = false;
     for (; *p; p++)
     {
         switch (*p)
         {
             case 0x07:
-                ret += TJS_N("\\a");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('a');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x08:
-                ret += TJS_N("\\b");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('b');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x0c:
-                ret += TJS_N("\\f");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('f');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x0a:
-                ret += TJS_N("\\n");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('n');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x0d:
-                ret += TJS_N("\\r");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('r');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x09:
-                ret += TJS_N("\\t");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('t');
+                q += 2;
                 hexflag = false;
                 continue;
             case 0x0b:
-                ret += TJS_N("\\v");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('v');
+                q += 2;
                 hexflag = false;
                 continue;
             case TJS_N('\\'):
-                ret += TJS_N("\\\\");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('\\');
+                q += 2;
                 hexflag = false;
                 continue;
             case TJS_N('\''):
-                ret += TJS_N("\\\'");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('\'');
+                q += 2;
                 hexflag = false;
                 continue;
             case TJS_N('\"'):
-                ret += TJS_N("\\\"");
+                q[0] = TJS_N('\\');
+                q[1] = TJS_N('"');
+                q += 2;
                 hexflag = false;
                 continue;
             default:
@@ -254,8 +291,10 @@ tTJSString tTJSString::EscapeC() const
                         tjs_char buf[20];
                         TJS_snprintf(buf, sizeof(buf) / sizeof(tjs_char), TJS_N("\\x%02x"),
                                      (int)*p);
+                        const size_t blen = TJS_strlen(buf);
+                        TJS_strncpy(q, buf, blen);
+                        q += blen;
                         hexflag = true;
-                        ret += buf;
                         continue;
                     }
                 }
@@ -263,17 +302,25 @@ tTJSString tTJSString::EscapeC() const
                 {
                     tjs_char buf[20];
                     TJS_snprintf(buf, sizeof(buf) / sizeof(tjs_char), TJS_N("\\x%02x"), (int)*p);
+                    const size_t blen = TJS_strlen(buf);
+                    TJS_strncpy(q, buf, blen);
+                    q += blen;
                     hexflag = true;
-                    ret += buf;
                 }
                 else
                 {
-                    ret += ttstr(p, chLen);
+                    TJS_strncpy(q, p, chLen);
+                    q += chLen;
                     p += chLen - 1;
                     hexflag = false;
                 }
         }
     }
+    *q = 0;
+    ret.FixLen();
+    TJSProfEscapeMs += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - profT0)
+                           .count();
     return ret;
 }
 //---------------------------------------------------------------------------

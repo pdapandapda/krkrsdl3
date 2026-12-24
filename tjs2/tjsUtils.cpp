@@ -10,10 +10,25 @@
 //---------------------------------------------------------------------------
 #include "tjsCommHead.h"
 
+#include <chrono>
+#include "tjs.h"
 #include "tjsUtils.h"
 
 namespace TJS
 {
+double TJSProfExprMs = 0;
+long long TJSProfExprCalls = 0;
+struct TJSExprProfScope
+{
+    std::chrono::steady_clock::time_point t;
+    TJSExprProfScope() : t(std::chrono::steady_clock::now()) { TJSProfExprCalls++; }
+    ~TJSExprProfScope()
+    {
+        TJSProfExprMs +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t)
+                .count();
+    }
+};
 //---------------------------------------------------------------------------
 iTJSDispatch2* TJSObjectTraceTarget;
 //---------------------------------------------------------------------------
@@ -128,8 +143,87 @@ tTJSString TJSVariantToReadableString(const tTJSVariant& val, tjs_int maxlen)
     return TJS_N("");
 }
 //---------------------------------------------------------------------------
+// 将字符串按 EscapeC 的规则转义并分块直写到文本流：普通片段整段写，
+// 只对需要转义的字符单独写，完全避免构造中间的 tTJSString。
+void TJSWriteEscapedC(iTJSTextWriteStream& stream, const tjs_char* p)
+{
+    if (!p || !*p)
+        return;
+    const tjs_char* runStart = p;
+    bool hexflag = false;
+    while (*p)
+    {
+        const tjs_char ch = *p;
+        const tjs_char* esc = NULL;
+        switch (ch)
+        {
+            case 0x07: esc = TJS_N("\\a"); break;
+            case 0x08: esc = TJS_N("\\b"); break;
+            case 0x0c: esc = TJS_N("\\f"); break;
+            case 0x0a: esc = TJS_N("\\n"); break;
+            case 0x0d: esc = TJS_N("\\r"); break;
+            case 0x09: esc = TJS_N("\\t"); break;
+            case 0x0b: esc = TJS_N("\\v"); break;
+            case TJS_N('\\'): esc = TJS_N("\\\\"); break;
+            case TJS_N('\''): esc = TJS_N("\\'"); break;
+            case TJS_N('"'): esc = TJS_N("\\\""); break;
+            default: break;
+        }
+        if (esc)
+        {
+            if (p > runStart)
+                stream.Write(runStart, (tjs_int)(p - runStart));
+            stream.Write(esc, 2);
+            p++;
+            runStart = p;
+            hexflag = false;
+            continue;
+        }
+        int chLen = (int)utf8_char_len((const char*)p);
+        if (chLen == 0)
+        {
+            if (p > runStart)
+                stream.Write(runStart, (tjs_int)(p - runStart));
+            p++;
+            runStart = p;
+            continue;
+        }
+        if (hexflag && chLen == 1 &&
+            ((ch >= TJS_N('a') && ch <= TJS_N('f')) || (ch >= TJS_N('A') && ch <= TJS_N('F')) ||
+             (ch >= TJS_N('0') && ch <= TJS_N('9'))))
+        {
+            if (p > runStart)
+                stream.Write(runStart, (tjs_int)(p - runStart));
+            tjs_char buf[20];
+            TJS_snprintf(buf, 20, TJS_N("\\x%02x"), (int)ch);
+            stream.Write(buf, (tjs_int)TJS_strlen(buf));
+            p++;
+            runStart = p;
+            hexflag = true;
+            continue;
+        }
+        if (chLen == 1 && ch < 0x20)
+        {
+            if (p > runStart)
+                stream.Write(runStart, (tjs_int)(p - runStart));
+            tjs_char buf[20];
+            TJS_snprintf(buf, 20, TJS_N("\\x%02x"), (int)ch);
+            stream.Write(buf, (tjs_int)TJS_strlen(buf));
+            p++;
+            runStart = p;
+            hexflag = true;
+            continue;
+        }
+        p += chLen;
+        hexflag = false;
+    }
+    if (p > runStart)
+        stream.Write(runStart, (tjs_int)(p - runStart));
+}
+//---------------------------------------------------------------------------
 tTJSString TJSVariantToExpressionString(const tTJSVariant& val)
 {
+    TJSExprProfScope profScope;
     // convert given variant to string which can be interpret as an expression.
     // this function does not convert objects ( returns empty string )
 

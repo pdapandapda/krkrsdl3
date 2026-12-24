@@ -444,5 +444,11 @@ extern tTJSString TJSInt32ToHex(tjs_uint32 num, int zeropad = 8);
 typedef tTJSString ttstr;
 /*]*/
 //---------------------------------------------------------------------------
+// saveStruct 诊断打点（临时）
+extern double TJSProfEscapeMs;
+extern long long TJSProfEscapeCalls;
+extern double TJSProfExprMs;
+extern long long TJSProfExprCalls;
+//---------------------------------------------------------------------------
 } // namespace TJS
 #endif

@@ -11,6 +11,8 @@
 
 #include "tjsCommHead.h"
 
+#include <chrono>
+#include <cstdio>
 #include "tjsDictionary.h"
 #include "tjsArray.h"
 #include "tjsBinarySerializer.h"
@@ -176,6 +178,11 @@ tTJSDictionaryClass::tTJSDictionaryClass() : tTJSNativeClass(TJS_N("Dictionary")
         else
         {
             iTJSTextWriteStream* stream = TJSCreateTextStreamForWrite(name, mode);
+            TJSProfEscapeMs = 0;
+            TJSProfEscapeCalls = 0;
+            TJSProfExprMs = 0;
+            TJSProfExprCalls = 0;
+            auto profT0 = std::chrono::steady_clock::now();
             try
             {
                 std::vector<iTJSDispatch2*> stack;
@@ -188,6 +195,17 @@ tTJSDictionaryClass::tTJSDictionaryClass() : tTJSNativeClass(TJS_N("Dictionary")
                 throw;
             }
             stream->Destruct();
+            const double profTotal = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - profT0)
+                                         .count();
+            if (profTotal >= 50.0)
+            {
+                std::fprintf(stdout,
+                             "[SAVEPROF] %s total=%.1f esc=%.1fms/%lld expr=%.1fms/%lld\n",
+                             name.c_str() ? name.c_str() : "?", profTotal, TJSProfEscapeMs,
+                             TJSProfEscapeCalls, TJSProfExprMs, TJSProfExprCalls);
+                std::fflush(stdout);
+            }
         }
 
         if (result)
@@ -498,7 +516,7 @@ tjs_error tTJSDictionaryNI::tSaveStructCallback::FuncCall(tjs_uint32 flag,
     Stream->Write(*IndentStr);
 
     Stream->Write(TJS_N("\""));
-    Stream->Write(ttstr(*param[0]).EscapeC());
+    TJSWriteEscapedC(*Stream, param[0]->GetString());
     Stream->Write(TJS_N("\" => "));
 
     tTJSVariantType type = param[2]->Type();

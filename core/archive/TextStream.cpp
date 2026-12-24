@@ -18,6 +18,8 @@
 
 #include <zlib.h>
 #include <vector>
+#include <chrono>
+#include <cstdio>
 
 /*
         Text stream is used by TJS's Array.save, Dictionary.saveStruct etc.
@@ -698,11 +700,27 @@ class tTVPTextWriteStream : public iTJSTextWriteStream
     // 调用 WriteBuffer；Switch 上 SD 卡每次小写入都走一次系统调用，累积会冻结数秒。
     static const size_t WRITE_FLUSH_THRESHOLD = 512 * 1024;
     std::vector<tjs_uint8> PendingWrite;
+    std::vector<tjs_wchar> WideScratch;
+
+    // 耗时打点（仅写入耗时 >=30ms 时在析构打印 [TEXTWR]）
+    ttstr ProfName;
+    std::chrono::steady_clock::time_point ProfStart;
+    double ProfOpenMs = 0, ProfBodyMs = 0, ProfConvMs = 0, ProfFlushMs = 0, ProfCloseMs = 0;
+    size_t ProfBytes = 0;
+    tjs_uint ProfWrites = 0, ProfFlushes = 0;
+
+    static double ProfElapsedMs(const std::chrono::steady_clock::time_point& t)
+    {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t)
+            .count();
+    }
 
     void FlushPendingWrite()
     {
         if (PendingWrite.empty())
             return;
+        auto t0 = std::chrono::steady_clock::now();
+        ProfFlushes++;
         try
         {
             Stream->WriteBuffer(PendingWrite.data(), (tjs_uint)PendingWrite.size());
@@ -710,8 +728,10 @@ class tTVPTextWriteStream : public iTJSTextWriteStream
         catch (...)
         {
             PendingWrite.clear();
+            ProfFlushMs += ProfElapsedMs(t0);
             throw;
         }
+        ProfFlushMs += ProfElapsedMs(t0);
         PendingWrite.clear();
     }
 
@@ -723,6 +743,8 @@ public:
         // cN: write in cipher at mode N ( currently n is ignored )
         // zN: write with compress at mode N ( N is compression level )
         // oN: write from binary offset N (in bytes)
+        ProfName = name;
+        ProfStart = std::chrono::steady_clock::now();
         Stream = NULL;
         CryptMode = -1;
         CompressionLevel = Z_DEFAULT_COMPRESSION;
@@ -815,6 +837,7 @@ public:
             WriteI64LE((tjs_uint64)0);
             WriteI64LE((tjs_uint64)0);
         }
+        ProfOpenMs = ProfElapsedMs(ProfStart);
     }
 
     ~tTVPTextWriteStream()
@@ -877,7 +900,20 @@ public:
             catch (...)
             {
             }
+            auto tClose = std::chrono::steady_clock::now();
             delete Stream;
+            ProfCloseMs = ProfElapsedMs(tClose);
+        }
+        double profTotal = ProfElapsedMs(ProfStart);
+        if (profTotal >= 30.0)
+        {
+            std::fprintf(stdout,
+                         "[TEXTWR] %s bytes=%zu writes=%u flushes=%u total=%.1f open=%.1f "
+                         "conv=%.1f body=%.1f flush=%.1f close=%.1f\n",
+                         ProfName.c_str() ? ProfName.c_str() : "?", ProfBytes, ProfWrites,
+                         ProfFlushes, profTotal, ProfOpenMs, ProfConvMs, ProfBodyMs, ProfFlushMs,
+                         ProfCloseMs);
+            std::fflush(stdout);
         }
     }
 
@@ -897,80 +933,116 @@ public:
         Stream->WriteBuffer(buf, 8);
     }
 
+    // 纯 ASCII 直接展开为 UTF-16LE 追加到内存缓冲（文件格式恒为小端）。
+    void AppendAsciiAsUtf16(const tjs_char* s, size_t n)
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        size_t old = PendingWrite.size();
+        PendingWrite.resize(old + n * 2);
+        tjs_uint8* out = PendingWrite.data() + old;
+        for (size_t i = 0; i < n; i++)
+        {
+            out[i * 2] = (tjs_uint8)s[i];
+            out[i * 2 + 1] = 0;
+        }
+        ProfConvMs += ProfElapsedMs(t0);
+        ProfBytes += n * 2;
+        ProfWrites++;
+        if (PendingWrite.size() >= WRITE_FLUSH_THRESHOLD)
+            FlushPendingWrite();
+    }
+
+    void Write(const tjs_char* targ)
+    {
+        if (!targ || !*targ)
+            return;
+        const tjs_int slen = (tjs_int)TJS_strlen(targ);
+        if (slen <= 0)
+            return;
+        WriteChars(targ, slen);
+    }
+
+    void Write(const tjs_char* chars, tjs_int len)
+    {
+        if (!chars || len <= 0)
+            return;
+        WriteChars(chars, len);
+    }
+
     void Write(const ttstr& targ)
     {
-        tjs_wchar* buf = NULL;
-        tjs_int len = 0;
-        try
+        const tjs_char* s = targ.c_str();
+        if (!s || !*s)
+            return;
+        const tjs_int slen = targ.GetLen();
+        if (slen <= 0)
+            return;
+        WriteChars(s, slen);
+    }
+
+    void WriteChars(const tjs_char* s, tjs_int slen)
+    {
+        // 快速路径：saveStruct 单次要写十万余次零碎片段，绝大多数是缩进/键名/逗号
+        // 等纯 ASCII。直接逐字节展开追加，省掉每次的 new/delete 与两趟 UTF-8 扫描。
+        if (CryptMode != 1)
         {
-            len = TVPUtf8ToWideCharString(targ.c_str(), NULL);
-            if (len <= 0)
+            bool ascii = true;
+            for (tjs_int i = 0; i < slen; i++)
+            {
+                if ((tjs_uint8)s[i] >= 0x80)
+                {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii)
+            {
+                AppendAsciiAsUtf16(s, (size_t)slen);
                 return;
-            buf = new tjs_wchar[len + 1];
-            TVPUtf8ToWideCharString(targ.c_str(), buf);
-            buf[len] = 0;
+            }
+        }
+
+        // 含非 ASCII：复用成员缓冲，一趟转换（UTF-16 码元数不会超过 UTF-8 字节数）。
+        auto t0 = std::chrono::steady_clock::now();
+        if (WideScratch.size() < (size_t)slen + 1)
+            WideScratch.resize((size_t)slen + 1);
+        tjs_int len = (tjs_int)TVPUtf8ToWideCharString(s, WideScratch.data());
+        if (len <= 0)
+            return;
+        tjs_wchar* buf = WideScratch.data();
 
 #if TJS_HOST_IS_BIG_ENDIAN
-            tjs_uint16* p;
-            if (CryptMode == 1)
-            {
-                // simple crypt
-                p = buf;
-                if (p)
-                {
-                    while (*p)
-                    {
-                        tjs_char ch = *p;
-                        ch = ((ch & 0xaaaaaaaa) >> 1) | ((ch & 0x55555555) << 1);
-                        *p = ch;
-                        p++;
-                    }
-                }
-            }
-
-            // re-order to little endian unicode text
-            p = buf;
-            if (p)
-            {
-                while (*p)
-                {
-                    *p = ((*p >> 8) & 0xff) + ((*p & 0xff) << 8);
-                    p++;
-                }
-            }
-
-            WriteRawData(str.c_str(), len * sizeof(tjs_char));
-#else
-            if (CryptMode == 1)
-            {
-                // simple crypt
-                tjs_wchar* p;
-                p = buf;
-                if (p)
-                {
-                    while (*p)
-                    {
-                        tjs_wchar ch = *p;
-                        ch = ((ch & 0xaaaaaaaa) >> 1) | ((ch & 0x55555555) << 1);
-                        *p = ch;
-                        p++;
-                    }
-                }
-
-                WriteRawData(buf, len * sizeof(tjs_wchar));
-            }
-            else
-            {
-                WriteRawData(buf, len * sizeof(tjs_wchar));
-            }
-#endif
-        }
-        catch (...)
+        if (CryptMode == 1)
         {
-            delete[] buf;
-            throw;
+            // simple crypt
+            for (tjs_int i = 0; i < len; i++)
+            {
+                tjs_char ch = buf[i];
+                ch = ((ch & 0xaaaaaaaa) >> 1) | ((ch & 0x55555555) << 1);
+                buf[i] = ch;
+            }
         }
-        delete[] buf;
+
+        // re-order to little endian unicode text
+        for (tjs_int i = 0; i < len; i++)
+        {
+            tjs_wchar ch = buf[i];
+            buf[i] = ((ch >> 8) & 0xff) + ((ch & 0xff) << 8);
+        }
+#else
+        if (CryptMode == 1)
+        {
+            // simple crypt
+            for (tjs_int i = 0; i < len; i++)
+            {
+                tjs_wchar ch = buf[i];
+                ch = ((ch & 0xaaaaaaaa) >> 1) | ((ch & 0x55555555) << 1);
+                buf[i] = ch;
+            }
+        }
+#endif
+        ProfConvMs += ProfElapsedMs(t0);
+        WriteRawData(buf, (size_t)len * sizeof(tjs_wchar));
     }
 
     void WriteRawData(void* ptr, size_t size)
@@ -1000,8 +1072,12 @@ public:
         else
         {
             // 合并零碎写入，达阈值再整块写盘
+            auto t0 = std::chrono::steady_clock::now();
             const tjs_uint8* p = (const tjs_uint8*)ptr;
             PendingWrite.insert(PendingWrite.end(), p, p + size);
+            ProfBodyMs += ProfElapsedMs(t0);
+            ProfBytes += size;
+            ProfWrites++;
             if (PendingWrite.size() >= WRITE_FLUSH_THRESHOLD)
                 FlushPendingWrite();
         }

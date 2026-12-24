@@ -12,6 +12,8 @@
 #include "tjsCommHead.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include "tjsArray.h"
 #include "tjsDictionary.h"
 #include "tjsUtils.h"
@@ -479,6 +481,11 @@ tTJSArrayClass::tTJSArrayClass() : tTJSNativeClass(TJS_N("Array"))
         else
         {
             iTJSTextWriteStream* stream = TJSCreateTextStreamForWrite(name, mode);
+            TJSProfEscapeMs = 0;
+            TJSProfEscapeCalls = 0;
+            TJSProfExprMs = 0;
+            TJSProfExprCalls = 0;
+            auto profT0 = std::chrono::steady_clock::now();
             try
             {
                 std::vector<iTJSDispatch2*> stack;
@@ -491,6 +498,17 @@ tTJSArrayClass::tTJSArrayClass() : tTJSNativeClass(TJS_N("Array"))
                 throw;
             }
             stream->Destruct();
+            const double profTotal = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - profT0)
+                                         .count();
+            if (profTotal >= 50.0)
+            {
+                std::fprintf(stdout,
+                             "[SAVEPROF] %s total=%.1f esc=%.1fms/%lld expr=%.1fms/%lld\n",
+                             name.c_str() ? name.c_str() : "?", profTotal, TJSProfEscapeMs,
+                             TJSProfEscapeCalls, TJSProfExprMs, TJSProfExprCalls);
+                std::fflush(stdout);
+            }
         }
 
         if (result)
@@ -1220,7 +1238,7 @@ void tTJSArrayNI::SaveStructuredDataForObject(iTJSDispatch2* dsp,
         // other objects
         stream.Write(TJS_N("null /* (object) \"")); // stored as a null
         tTJSVariant val(dsp, dsp);
-        stream.Write(ttstr(val).EscapeC());
+        TJSWriteEscapedC(stream, val.GetString());
         stream.Write(TJS_N("\" */"));
     }
     else

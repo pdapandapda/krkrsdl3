@@ -51,6 +51,9 @@ extern tTJSString TJSVariantToReadableString(const tTJSVariant& val, tjs_int max
 extern tTJSString TJSVariantToExpressionString(const tTJSVariant& val);
 // convert given variant to string which can be interpret as an expression.
 // this function does not convert objects ( returns empty string )
+class iTJSTextWriteStream;
+// 将字符串按 EscapeC 规则转义后分块直写到文本流，不构造中间字符串
+extern void TJSWriteEscapedC(iTJSTextWriteStream& stream, const tjs_char* p);
 
 //---------------------------------------------------------------------------
 

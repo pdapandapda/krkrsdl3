@@ -188,6 +188,19 @@ class iTJSTextWriteStream
 {
 public:
     virtual void Write(const tTJSString& targ) = 0;
+    // 直接接收窄字符指针的重载：避免调用点把字面量包装成临时 tTJSString（堆分配）。
+    // saveStruct 单次会写十多万个字面量片段，默认实现退化为构造临时对象。
+    virtual void Write(const tjs_char* targ)
+    {
+        if (targ)
+            Write(tTJSString(targ));
+    }
+    // 定长字符切片写入（不要求以 0 结尾），供转义直写等热路径避免构造临时字符串。
+    virtual void Write(const tjs_char* chars, tjs_int len)
+    {
+        if (chars && len > 0)
+            Write(tTJSString(chars, len));
+    }
     virtual void Destruct() = 0; // must delete itself
     virtual ~iTJSTextWriteStream() {}
 };
