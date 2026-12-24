@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <cstring>
 
+extern bool g_vnDiagEnabled;
+
 /*
         Text stream is used by TJS's Array.save, Dictionary.saveStruct etc.
         to input/output text files.
@@ -431,6 +433,13 @@ public:
         CryptMode = -1;
 
         // check o mode
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[TEXTREAD] open %s mode=%s\n",
+                         name.c_str() ? name.c_str() : "?",
+                         modestr.c_str() ? modestr.c_str() : "?");
+            std::fflush(stdout);
+        }
         Stream = TVPCreateStream(name, TJS_BS_READ);
 
         tjs_uint64 ofs = 0;
@@ -484,6 +493,17 @@ public:
                     // compressed text stream
                     tjs_uint64 compressed = Stream->ReadI64LE();
                     tjs_uint64 uncompressed = Stream->ReadI64LE();
+                    if (g_vnDiagEnabled)
+                    {
+                        std::fprintf(stdout,
+                                     "[TEXTREAD] z %s comp=%llu uncomp=%llu pos=%llu "
+                                     "size=%llu\n",
+                                     name.c_str(), (unsigned long long)compressed,
+                                     (unsigned long long)uncompressed,
+                                     (unsigned long long)Stream->GetPosition(),
+                                     (unsigned long long)Stream->GetSize());
+                        std::fflush(stdout);
+                    }
                     if (compressed != (unsigned long)compressed ||
                         uncompressed != (unsigned long)uncompressed)
                         TVPThrowExceptionMessage(TVPUnsupportedCipherMode, "");
@@ -498,6 +518,12 @@ public:
                         int result = uncompress(/* uncompress from zlib */
                                                 (unsigned char*)unbuf, &destlen,
                                                 (unsigned char*)nbuf, (unsigned long)compressed);
+                        if (g_vnDiagEnabled)
+                        {
+                            std::fprintf(stdout, "[TEXTREAD] z %s result=%d destlen=%lu\n",
+                                         name.c_str(), result, destlen);
+                            std::fflush(stdout);
+                        }
                         if (result != Z_OK || destlen != (unsigned long)uncompressed)
                             TVPThrowExceptionMessage(TVPUnsupportedCipherMode, "");
                         unbuf[destlen / 2] = 0;
@@ -813,6 +839,14 @@ public:
         // now output text stream will write unicode texts
         static tjs_uint8 bommark[4] = {0xff, 0xfe, 0x00, 0x00 /*dummy 2bytes*/};
         Stream->WriteBuffer(bommark, 2);
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[TEXTWRITE] %s mode=%s crypt=%d pos=%llu\n",
+                         name.c_str() ? name.c_str() : "?",
+                         modestr.c_str() ? modestr.c_str() : "?",
+                         CryptMode, (unsigned long long)Stream->GetPosition());
+            std::fflush(stdout);
+        }
 
         if (CryptMode == 2)
         {
@@ -907,7 +941,7 @@ public:
             ProfCloseMs = ProfElapsedMs(tClose);
         }
         double profTotal = ProfElapsedMs(ProfStart);
-        if (profTotal >= 30.0)
+        if (g_vnDiagEnabled && profTotal >= 30.0)
         {
             std::fprintf(stdout,
                          "[TEXTWR] %s bytes=%zu writes=%u flushes=%u total=%.1f open=%.1f "

@@ -53,6 +53,8 @@
 #include "tjsNativeMenuItem.h"
 #include "TVPSettings.h"
 
+extern bool g_vnDiagEnabled;
+
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 // -- -- -- -- -- - tTVPAtInstallClass
 //---------------------------------------------------------------------------
@@ -852,6 +854,14 @@ void TVPExecuteStorage(const ttstr& name,
 
     ttstr place(TVPSearchPlacedPath(name));
     ttstr shortname(TVPExtractStorageName(place));
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[EXEC] start name=%s mode=%s place=%s expr=%d\n",
+                     name.c_str() ? name.c_str() : "?",
+                     modestr ? modestr : "?", place.c_str() ? place.c_str() : "?",
+                     (int)isexpression);
+        std::fflush(stdout);
+    }
 
     iTJSTextReadStream* stream = TVPCreateTextStreamForRead(place, modestr);
     ttstr buffer;
@@ -861,17 +871,46 @@ void TVPExecuteStorage(const ttstr& name,
     }
     catch (...)
     {
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[EXEC] read-exception name=%s\n", name.c_str());
+            std::fflush(stdout);
+        }
         stream->Destruct();
         throw;
     }
     stream->Destruct();
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[EXEC] read-done name=%s buflen=%d\n",
+                     name.c_str() ? name.c_str() : "?", (int)buffer.GetLen());
+        std::fflush(stdout);
+    }
 
     if (TVPScriptEngine)
     {
-        if (!isexpression)
-            TVPScriptEngine->ExecScript(buffer, result, context, &shortname);
-        else
-            TVPScriptEngine->EvalExpression(buffer, result, context, &shortname);
+        try
+        {
+            if (!isexpression)
+                TVPScriptEngine->ExecScript(buffer, result, context, &shortname);
+            else
+                TVPScriptEngine->EvalExpression(buffer, result, context, &shortname);
+        }
+        catch (...)
+        {
+            if (g_vnDiagEnabled)
+            {
+                std::fprintf(stdout, "[EXEC] eval-exception name=%s\n",
+                             name.c_str() ? name.c_str() : "?");
+                std::fflush(stdout);
+            }
+            throw;
+        }
+    }
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[EXEC] done name=%s\n", name.c_str() ? name.c_str() : "?");
+        std::fflush(stdout);
     }
 }
 

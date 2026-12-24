@@ -24,10 +24,21 @@
 #include <chrono>
 #include <cstdio>
 
+extern bool g_vnDiagEnabled;
+
 namespace krkrsdl3
 {
 static std::atomic<int> g_drawPathGpuFrames{0};
 static std::atomic<int> g_drawPathCpuFrames{0};
+static std::atomic<TVPWindow*> g_deferredWindowUpdate{nullptr};
+void TVPNoteDeferredWindowUpdate(TVPWindow* window)
+{
+    g_deferredWindowUpdate.store(window, std::memory_order_relaxed);
+}
+TVPWindow* TVPTakeDeferredWindowUpdate()
+{
+    return g_deferredWindowUpdate.exchange(nullptr, std::memory_order_relaxed);
+}
 void TVPNoteCompositePath(bool gpu)
 {
     if (gpu)
@@ -592,6 +603,15 @@ void tTVPBasicDrawDevice::Update()
                 {
                     LastFrameWasGPU = true;
                     krkrsdl3::TVPNoteCompositePath(true);
+                    // 跳过本次整帧合成时，本次窗口更新事件已从队列取出并会被清掉；
+                    // 如果不补一次更新，待处理的 onPaint（KAG 靠它置 PaintFlag 推进读档/
+                    // 剧情状态机）和脏区就永远不会被消费 —— 实测读档卡在 Now Loading。
+                    krkrsdl3::TVPNoteDeferredWindowUpdate(Window);
+                    if (g_vnDiagEnabled)
+                    {
+                        std::fprintf(stdout, "[UPD] throttle-defer\n");
+                        std::fflush(stdout);
+                    }
                     return;
                 }
                 s_lastGpuComposite = nowT;

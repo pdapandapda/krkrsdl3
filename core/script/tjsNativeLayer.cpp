@@ -22,7 +22,24 @@
 #include "tjsNativeBitmap.h"
 #include "tjsNativeFont.h"
 #include "tjsNativeRect.h"
+#include <chrono>
+#include <cstdio>
 
+extern bool g_vnDiagEnabled;
+
+static bool TransDiagDue()
+{
+    if (!g_vnDiagEnabled)
+        return false;
+    static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - last).count() >= 0.1)
+    {
+        last = now;
+        return true;
+    }
+    return false;
+}
 //---------------------------------------------------------------------------
 // tTVPLayerGPUSource: external GPU content source for a Layer
 //---------------------------------------------------------------------------
@@ -6254,6 +6271,12 @@ void tTJSNI_BaseLayer::TriggerOnPaintEvents()
     if (CallOnPaint)
     {
         CallOnPaint = false;
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[PAINT] fire layer=%p visible=%d\n", (void*)this,
+                         (int)GetVisible());
+            std::fflush(stdout);
+        }
         static ttstr eventname(TJS_N("onPaint"));
         TVPPostEvent(Owner, Owner, eventname, 0, TVP_EPT_IMMEDIATE, 0, NULL);
     }
@@ -6281,6 +6304,13 @@ void tTJSNI_BaseLayer::BeforeCompletion()
     if (InTransition)
     {
         // transition is processing
+        if (TransWithChildren && TransDiagDue())
+        {
+            std::fprintf(stdout, "[TRANS] before layer=%p tick=%llu children=%d selfupdate=%d\n",
+                         (void*)this, (unsigned long long)TransTick, (int)TransWithChildren,
+                         (int)TransSelfUpdate);
+            std::fflush(stdout);
+        }
 
         if (DivisibleTransHandler)
         {
@@ -6339,6 +6369,12 @@ void tTJSNI_BaseLayer::AfterCompletion()
             // notify start of processing unit
             tjs_error er;
             er = DivisibleTransHandler->EndProcess();
+            if (TransWithChildren && TransDiagDue())
+            {
+                std::fprintf(stdout, "[TRANS] after layer=%p tick=%llu er=%d\n", (void*)this,
+                             (unsigned long long)TransTick, (int)er);
+                std::fflush(stdout);
+            }
             if (er != TJS_S_TRUE && TVPTransAdvanceSuppressCount == 0)
                 StopTransitionByHandler();
         }
@@ -7587,6 +7623,12 @@ void tTJSNI_BaseLayer::StartTransition(const ttstr& name,
                                        tTJSVariantClosure options)
 {
     // start transition
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[TRANS] start layer=%p name=%s children=%d src=%p\n", (void*)this,
+                     name.c_str() ? name.c_str() : "?", (int)withchildren, (void*)transsource);
+        std::fflush(stdout);
+    }
 
     // is current transition processing?
     if (InTransition)
@@ -7769,6 +7811,13 @@ void tTJSNI_BaseLayer::InternalStopTransition()
     // stop transition
     if (InTransition)
     {
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[TRANS] stop layer=%p children=%d src=%p tick=%llu\n",
+                         (void*)this, (int)TransWithChildren, (void*)TransSrc,
+                         (unsigned long long)TransTick);
+            std::fflush(stdout);
+        }
         InTransition = false;
         TransCompEventPrevented = false;
 
@@ -7825,6 +7874,15 @@ void tTJSNI_BaseLayer::InternalStopTransition()
             GiveUpdateTransHandler->Release(), GiveUpdateTransHandler = NULL;
 
         // fire event
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout,
+                         "[TRANS] stop-diag layer=%p owner=%p shutdown=%d transsrcalive=%d "
+                         "transsrc=%p\n",
+                         (void*)this, (void*)Owner, (int)Shutdown, (int)transsrcalive,
+                         (void*)TransSrc);
+            std::fflush(stdout);
+        }
         if (Owner && !Shutdown && transsrcalive)
         {
             static ttstr eventname(TJS_N("onTransitionCompleted"));
@@ -7855,11 +7913,23 @@ void tTJSNI_BaseLayer::InternalStopTransition()
 void tTJSNI_BaseLayer::StopTransition()
 {
     // stop the transition by manual
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[TRANS] manual-stop layer=%p eventdisabled=%d\n", (void*)this,
+                     (int)TVPEventDisabled);
+        std::fflush(stdout);
+    }
     InternalStopTransition();
 }
 //---------------------------------------------------------------------------
 void tTJSNI_BaseLayer::StopTransitionByHandler()
 {
+    if (g_vnDiagEnabled)
+    {
+        std::fprintf(stdout, "[TRANS] handler-stop layer=%p eventdisabled=%d\n", (void*)this,
+                     (int)TVPEventDisabled);
+        std::fflush(stdout);
+    }
     // stopping of the transition caused by the handler
     if (!TVPEventDisabled)
     {
@@ -7875,6 +7945,13 @@ void tTJSNI_BaseLayer::StopTransitionByHandler()
 //---------------------------------------------------------------------------
 void tTJSNI_BaseLayer::InvokeTransition(tjs_uint64 tick)
 {
+    if (TransWithChildren && TransDiagDue())
+    {
+        std::fprintf(stdout, "[TRANS] invoke layer=%p tick=%llu prev=%llu prevented=%d\n",
+                     (void*)this, (unsigned long long)tick, (unsigned long long)TransTick,
+                     (int)TransCompEventPrevented);
+        std::fflush(stdout);
+    }
     if (!TransCompEventPrevented)
     {
         if (UseTransTickCallback)

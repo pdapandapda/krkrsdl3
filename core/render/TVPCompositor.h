@@ -11,8 +11,14 @@
 //---------------------------------------------------------------------------
 // 通用合成器，用来管理所有非Layer/Bitmap系列的渲染，包括上屏Windows/Surface、emote-GPU加速
 //---------------------------------------------------------------------------
+class TVPWindow;
+
 namespace krkrsdl3
 {
+// GPU 合成节流（<8ms 跳过整帧合成）：被跳过的 Update 不能丢失待处理的
+// onPaint/脏区，这里记录对应窗口，窗口更新事件派发完毕后重新投递一次。
+void TVPNoteDeferredWindowUpdate(TVPWindow* window);
+TVPWindow* TVPTakeDeferredWindowUpdate();
 //---------------------------------------------------------------------------
 // 渲染后端抽象层（合并接口）
 //

@@ -5,6 +5,7 @@
 
 #include "TVPSystem.h"
 #include "TVPWindow.h"
+#include "TVPCompositor.h"
 #include "tjsDictionary.h"
 #include "TVPMsg.h"
 #include "TVPScript.h"
@@ -17,6 +18,8 @@
 #include "TVPSettings.h"
 
 #include <chrono>
+
+extern bool g_vnDiagEnabled;
 
 //---------------------------------------------------------------------------
 // tTVPEvent  : script event class
@@ -96,10 +99,20 @@ public:
     void Deliver()
     {
         if (!TJSIsObjectValid(Target->IsValid(0, NULL, NULL, Target)))
+        {
+            if (g_vnDiagEnabled && EventName == ttstr("onTransitionCompleted"))
+                std::fprintf(stdout, "[TRANS] deliver target-invalid layer_event\n");
             return; // The target had been invalidated
+        }
         tTJSVariant** ArgsPtr = new tTJSVariant*[NumArgs];
         for (tjs_uint i = 0; i < NumArgs; i++)
             ArgsPtr[i] = Args + i;
+        const bool diagEv = g_vnDiagEnabled && (EventName == ttstr("onTransitionCompleted"));
+        if (diagEv)
+        {
+            std::fprintf(stdout, "[TRANS] deliver begin target=%p\n", (void*)Target);
+            std::fflush(stdout);
+        }
         try
         {
             Target->FuncCall(0, EventName.c_str(), EventName.GetHint(), NULL, NumArgs, ArgsPtr,
@@ -107,8 +120,18 @@ public:
         }
         catch (...)
         {
+            if (diagEv)
+            {
+                std::fprintf(stdout, "[TRANS] deliver exception\n");
+                std::fflush(stdout);
+            }
             delete[] ArgsPtr;
             throw;
+        }
+        if (diagEv)
+        {
+            std::fprintf(stdout, "[TRANS] deliver end\n");
+            std::fflush(stdout);
         }
         delete[] ArgsPtr;
     }
@@ -783,6 +806,17 @@ void TVPDeliverWindowUpdateEvents()
     }
     TVPWinUpdateEventQueue.clear();
     TVPWindowUpdateEventsDelivering = false;
+    // GPU 合成节流跳过的 Update：队列清空后重新投递一次窗口更新，直到节流窗口过去
+    // （8ms）真正完成合成并消费 onPaint/脏区。
+    if (TVPWindow* defw = krkrsdl3::TVPTakeDeferredWindowUpdate())
+    {
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[UPD] throttle-retry\n");
+            std::fflush(stdout);
+        }
+        TVPPostWindowUpdate(defw);
+    }
 }
 //---------------------------------------------------------------------------
 

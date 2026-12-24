@@ -1,6 +1,8 @@
 #pragma once
 
 #include "TVPFontstruc.h"
+#include <cstdio>
+extern bool g_vnDiagEnabled;
 #include "ComplexRect.h"
 #include "drawable.h"
 #include "tvpinputdefs.h"
@@ -1044,6 +1046,12 @@ public:
     }
     void UpdateByScript()
     {
+        if (g_vnDiagEnabled)
+        {
+            std::fprintf(stdout, "[PAINT] script-update layer=%p visible=%d\n", (void*)this,
+                         (int)GetVisible());
+            std::fflush(stdout);
+        }
         CallOnPaint = true;
         Update();
     }
