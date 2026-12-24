@@ -15,8 +15,8 @@ struct SwitchConfig {
     std::string renderer;
     // 上次运行的目标，仅用于选择器预选中
     std::string last_target;
-    // FPS 叠加层开关（游戏内 Y 键仍可临时切换，不会写回这里）
-    bool show_fps = true;
+    // FPS 叠加层开关（默认关；游戏内 Y 键仍可临时切换，不会写回这里）
+    bool show_fps = false;
     // 诊断：perf=1 时每 120 个逻辑帧输出一行 [perf]，并按帧分解
     // 合成(Update)/上传(Show)/其余(脚本·事件·加载) 的耗时；同时打开 Vulkan 后端的
     // [vkprof] 阶段日志（等价于 KRKR_VK_PROF=1）。平时保持关闭，排查卡顿时再开。

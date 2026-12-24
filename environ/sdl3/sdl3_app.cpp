@@ -389,8 +389,9 @@ static void openAllConnectedGamepads() {
 }
 #endif
 
-// FPS 叠加层开关：选择器设置页写入 ini，启动时在这里应用（游戏内 Y 键仍可临时切换）
-bool g_showFpsOverlay = true;
+// FPS 叠加层开关：默认关闭；命令行后缀 -fps / -fps=1 开启（-fps=0 关闭）。
+// Switch 上选择器设置页写入 ini 的 fps= 作为启动默认值，命令行显式指定优先。
+bool g_showFpsOverlay = false;
 
 // 诊断日志开关（ini: perf=1）：输出 [perf] 每帧耗时分解 + Vulkan 端 [vkprof]
 bool g_perfLogEnabled = false;
@@ -713,6 +714,27 @@ SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
     {
         SDL_Log("[CRASH] TVPParseArguments unknown exception!");
         return SDL_APP_FAILURE;
+    }
+
+    /* 左上角 FPS 叠加层默认关闭；命令行后缀 -fps / -fps=1 开启，-fps=0 关闭。
+       vnrun 设置页会把选择结果以 -fps=0/1（以及 -render=...）原样传给内核。 */
+    try
+    {
+        tTJSVariant fpsOpt;
+        if (TVPGetCommandLine(TJS_N("-fps"), &fpsOpt))
+        {
+            ttstr fpsStr(fpsOpt);
+            std::string v = fpsStr.AsStdString();
+            for (char& ch : v)
+                ch = (char)std::tolower((unsigned char)ch);
+            const bool on = !(v == "0" || v == "off" || v == "false" || v == "no" ||
+                              v == "disable" || v == "disabled");
+            g_showFpsOverlay = on;
+            SDL_Log("[CONFIG] fps overlay=%d (-fps=%s)", (int)on, v.c_str());
+        }
+    }
+    catch (...)
+    {
     }
 
     /* 合并仓库修复：命令行选项解析完成后再初始化 AutoTest 宿主 */
