@@ -524,7 +524,8 @@ public:
 //---------------------------------------------------------------------------
 // Cross fade transition handler
 //---------------------------------------------------------------------------
-class tTVPCrossFadeTransHandler : public iTVPDivisibleTransHandler
+class tTVPCrossFadeTransHandler : public iTVPDivisibleTransHandler,
+                                  public iTVPGpuTransProvider
 {
     tjs_int RefCount;
 
@@ -612,6 +613,19 @@ public:
         /*in*/ iTVPScanLineProvider* src2);
 
     virtual void Blend(tTVPDivisibleData* data);
+
+    // GPU 转场参数：crossfade 只需当前相位
+    bool GetGpuTransDesc(tTVPGpuTransDesc* desc) const override
+    {
+        if (!desc)
+            return false;
+        desc->Kind = gttCrossFade;
+        desc->Phase = Phase;
+        desc->PhaseMax = PhaseMax;
+        desc->Vague = 0;
+        desc->Rule = nullptr;
+        return true;
+    }
 };
 //---------------------------------------------------------------------------
 
@@ -847,6 +861,17 @@ public:
     // tTVPCrossFadeTransHandler::blend override
     void Blend(tTVPDivisibleData* data);
     // tTVPCrossFadeTransHandler::blend override
+
+    bool GetGpuTransDesc(tTVPGpuTransDesc* desc) const override
+    {
+        if (!desc)
+            return false;
+        inherited::GetGpuTransDesc(desc);
+        desc->Kind = gttUniversal;
+        desc->Vague = Vague;
+        desc->Rule = Rule;
+        return true;
+    }
 };
 //---------------------------------------------------------------------------
 class tTVPUniversalTransHandlerProvider : public tTVPCrossFadeTransHandlerProvider
@@ -955,6 +980,17 @@ class tTVPScrollTransHandler : public tTVPCrossFadeTransHandler
     tTVPScrollTransStay Stay;
 
 public:
+    bool GetGpuTransDesc(tTVPGpuTransDesc* desc) const override
+    {
+        if (!desc)
+            return false;
+        inherited::GetGpuTransDesc(desc);
+        desc->Kind = gttScroll;
+        desc->From = (tjs_int)From;
+        desc->Stay = (tjs_int)Stay;
+        return true;
+    }
+
     tTVPScrollTransHandler(iTVPSimpleOptionProvider* options,
                            tTVPLayerType layertype,
                            tjs_uint64 time,

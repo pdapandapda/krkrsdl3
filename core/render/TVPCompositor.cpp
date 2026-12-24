@@ -7,6 +7,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <thread>
 #include <vector>
 #include <mutex>
 
@@ -51,13 +53,93 @@ void TVPGetCompositorLockStats(double* waitMs, int* waitCount, double* maxMs)
     if (maxMs)
         *maxMs = (double)mx / 1e6;
 }
+
+// 线程命名 + 长等待/长持有日志（诊断，读档卡顿定位用）。
+// Switch/devkitA64 下不能依赖 thread_local 首次 TLS 访问，这里用固定槽位表。
+namespace
+{
+struct ThreadSlotEntry
+{
+    std::atomic<bool> used{false};
+    std::thread::id id{};
+    const char* name = "?";
+};
+ThreadSlotEntry g_threadSlots[8];
+std::mutex g_threadSlotMutex;
+// 持有者槽位与起始时间（只在持锁时更新；等锁线程只读，用于日志）
+std::atomic<int> g_lockOwnerSlot{-1};
+std::atomic<uint64_t> g_lockOwnerSinceNs{0};
+// 每个槽位的递归深度与最外层持锁起点（同一时刻只有持锁线程写自己的槽位）
+int g_slotLockDepth[8] = {0};
+uint64_t g_slotLockStartNs[8] = {0};
+
+uint64_t NowNs()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int FindThreadSlot()
+{
+    const std::thread::id self = std::this_thread::get_id();
+    for (int i = 0; i < 8; ++i)
+    {
+        if (g_threadSlots[i].used.load(std::memory_order_acquire) && g_threadSlots[i].id == self)
+            return i;
+    }
+    std::lock_guard<std::mutex> lk(g_threadSlotMutex);
+    for (int i = 0; i < 8; ++i)
+    {
+        if (g_threadSlots[i].used.load(std::memory_order_relaxed) && g_threadSlots[i].id == self)
+            return i;
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        if (!g_threadSlots[i].used.load(std::memory_order_relaxed))
+        {
+            g_threadSlots[i].id = self;
+            g_threadSlots[i].name = "?";
+            g_threadSlots[i].used.store(true, std::memory_order_release);
+            return i;
+        }
+    }
+    return -1;
+}
+} // namespace
+
+void TVPNameCompositorThread(const char* name)
+{
+    if (!name)
+        return;
+    std::lock_guard<std::mutex> lk(g_threadSlotMutex);
+    const std::thread::id self = std::this_thread::get_id();
+    for (int i = 0; i < 8; ++i)
+    {
+        if (g_threadSlots[i].used.load(std::memory_order_relaxed) && g_threadSlots[i].id == self)
+        {
+            g_threadSlots[i].name = name;
+            return;
+        }
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        if (!g_threadSlots[i].used.load(std::memory_order_relaxed))
+        {
+            g_threadSlots[i].id = self;
+            g_threadSlots[i].name = name;
+            g_threadSlots[i].used.store(true, std::memory_order_release);
+            return;
+        }
+    }
+}
 void TVPLockCompositor()
 {
-    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t w0 = NowNs();
     CompositorMutex().lock();
-    const auto t1 = std::chrono::steady_clock::now();
-    const uint64_t waited =
-        (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    const uint64_t w1 = NowNs();
+    const uint64_t waited = w1 - w0;
+    const int slot = FindThreadSlot();
     if (waited > 50000) // > 0.05ms 才记，过滤无竞争
     {
         LockWaitNs.fetch_add(waited, std::memory_order_relaxed);
@@ -67,11 +149,46 @@ void TVPLockCompositor()
                !LockWaitMaxNs.compare_exchange_weak(prev, waited, std::memory_order_relaxed))
         {
         }
+        if (waited >= 100000000ull) // >= 100ms 打一行，定位被谁挡了多久
+        {
+            const int owner = g_lockOwnerSlot.load(std::memory_order_relaxed);
+            const uint64_t ownerSince = g_lockOwnerSinceNs.load(std::memory_order_relaxed);
+            const double ownerHeldMs =
+                (owner >= 0 && ownerSince != 0 && w0 >= ownerSince) ? (double)(w0 - ownerSince) / 1e6 : -1.0;
+            std::fprintf(stderr, "[LOCK] %s waited %.1fms for compositor (holder=%s held~%.1fms)\n",
+                         slot >= 0 ? g_threadSlots[slot].name : "?", (double)waited / 1e6,
+                         owner >= 0 ? g_threadSlots[owner].name : "?", ownerHeldMs);
+        }
+    }
+    if (slot >= 0)
+    {
+        if (g_slotLockDepth[slot]++ == 0)
+        {
+            g_slotLockStartNs[slot] = w1;
+            g_lockOwnerSinceNs.store(w1, std::memory_order_relaxed);
+            g_lockOwnerSlot.store(slot, std::memory_order_relaxed);
+        }
     }
     ++CompositorLockDepth;
 }
 void TVPUnlockCompositor()
 {
+    const int slot = FindThreadSlot();
+    if (slot >= 0)
+    {
+        const uint64_t now = NowNs();
+        if (--g_slotLockDepth[slot] <= 0)
+        {
+            g_slotLockDepth[slot] = 0;
+            const uint64_t held = now >= g_slotLockStartNs[slot] ? now - g_slotLockStartNs[slot] : 0;
+            if (held >= 200000000ull) // >= 200ms 持锁，打一行看是谁在锁里干了什么
+            {
+                std::fprintf(stderr, "[LOCK] %s held %.1fms\n",
+                             g_threadSlots[slot].name, (double)held / 1e6);
+            }
+            g_lockOwnerSlot.store(-1, std::memory_order_relaxed);
+        }
+    }
     // 释放必须发生在解锁之前：另一个线程拿到锁后会立刻 make current，
     // 而 EGL 要求原持有者先解除绑定（否则 eglMakeCurrent 返回 EGL_BAD_ACCESS）。
     if (--CompositorLockDepth <= 0)

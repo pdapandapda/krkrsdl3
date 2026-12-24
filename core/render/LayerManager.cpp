@@ -18,6 +18,8 @@
 #include "TVPEvent.h"
 #include "TVPSystem.h"
 #include "TVPDebug.h"
+#include <chrono>
+#include <cstdio>
 #include "LayerTreeOwner.h"
 
 #include "tjsNativeLayer.h"
@@ -1208,19 +1210,32 @@ bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
         return false;
 
     // 任意节点有活动转场：交给 CPU 完整路径（转场进度/临时图语义复杂）
+    // 注意只看 InTransition：handler 指针在非转场期间残留（或刚释放前）不代表
+    // 正在转场，之前 `|| DivisibleTransHandler || GiveUpdateTransHandler` 会把
+    // 这类节点也判成转场，整帧误回退 CPU。
     bool hasTransition = false;
+    const char* tfReason = nullptr;
+    int tfType = -1, tfOpa = -1;
     auto scan = [&](auto&& self, tTJSNI_BaseLayer* l) -> void {
         if (!l || hasTransition)
             return;
-        if (l->InTransition || l->DivisibleTransHandler || l->GiveUpdateTransHandler)
+        if (l->InTransition)
         {
             // 无子层的 divisible 转场由 GPU 合成器在 DrawImage 内逐层计算后合成，
             // 不需要整帧回退 CPU；带子层/其他类型转场仍回退 CPU 完整路径。
-            const bool gpuSupported = l->InTransition && !l->TransWithChildren &&
-                                      l->DivisibleTransHandler && l->MainImage;
+            // 叶子：DrawImage 内 GPU 混合（crossfade/scroll/universal）
+            // 带子层（TransWithChildren）：GPU 渲染两棵子树到临时目标后混合
+            const bool gpuSupported =
+                l->DivisibleTransHandler &&
+                (l->TransWithChildren ? (l->TransSrc != nullptr) : (l->MainImage != nullptr));
             if (!gpuSupported)
             {
                 hasTransition = true;
+                tfType = (int)l->DisplayType;
+                tfOpa = (int)l->Opacity;
+                tfReason = l->TransWithChildren      ? "trans-with-children"
+                           : !l->DivisibleTransHandler ? "give-update/non-divisible"
+                                                       : "no-main-image";
                 return;
             }
         }
@@ -1229,16 +1244,40 @@ bool tTVPLayerManager::UpdateToDrawDeviceGPU(tTVPGPULayerCompositor* comp,
     };
     scan(scan, Primary);
     if (hasTransition)
+    {
+        // 限流打点：转场期间每帧都会走到这里，最多 1 秒一条，供定位回退来源
+        static std::chrono::steady_clock::time_point s_lastFallbackLog;
+        const auto nowFb = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(nowFb - s_lastFallbackLog).count() >= 1.0)
+        {
+            s_lastFallbackLog = nowFb;
+            std::fprintf(stderr, "[GPUFALL] scan reason=%s displayType=%d opa=%d\n", tfReason,
+                         tfType, tfOpa);
+        }
         return false;
+    }
 
+    const auto t0 = std::chrono::steady_clock::now();
+    // 与 CPU 路径（UpdateToDrawDeviceWithExternalMaterialize）一致：先触发各层
+    // onPaint（Live2D 等外部 GPU 源在这里更新自己的 Vulkan 目标），GPU 合成器
+    // 直接采样该目标纹理（GpuSource->GetTexture()），不做 GPU→CPU 回读物化。
+    Primary->TriggerOnPaintEvents();
     Primary->BeforeCompletion();
+    const auto t1 = std::chrono::steady_clock::now();
     const bool ok = comp->Render(Primary, width, height);
+    const auto t2 = std::chrono::steady_clock::now();
     if (ok)
     {
         // GPU 全帧重绘，不再依赖脏矩形累积
         UpdateRegion.Clear();
     }
     Primary->AfterCompletion();
+    const auto t3 = std::chrono::steady_clock::now();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const double beforeMs = ms(t0, t1), renderMs = ms(t1, t2), afterMs = ms(t2, t3);
+    if (beforeMs + renderMs + afterMs >= 100.0)
+        std::fprintf(stderr, "[SYNC] LayerMgrGPU before=%.1f render=%.1f after=%.1f ok=%d\n",
+                     beforeMs, renderMs, afterMs, (int)ok);
     return ok;
 }
 //---------------------------------------------------------------------------

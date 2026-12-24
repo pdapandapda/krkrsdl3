@@ -15,6 +15,7 @@
 #include "RenderManager.h"
 #include "FontRasterizer.h"
 #include "LayerManager.h"
+#include "TVPCompositor.h"
 #include "TVPFont.h"
 #include "Platform.h"
 
@@ -6302,9 +6303,12 @@ void tTJSNI_BaseLayer::BeforeCompletion()
         }
     }
 
-    if (InTransition && TransWithChildren && TransUpdateType == tutDivisible)
+    if (InTransition && TransWithChildren && TransUpdateType == tutDivisible &&
+        !krkrsdl3::TVPIsGPULayerCompositing())
     {
         // complete all area of the layer
+        // GPU 合成时不需要这份 CPU 整树快照：GPULayerCompositor 会把两棵子树
+        // 直接渲染到 GPU 临时目标再做转场混合（见 RenderTreeTransition）。
         InTransition = false; // cheat!!!
         TransDrawable.Src1Bmp = Complete();
         InTransition = true;

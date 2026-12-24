@@ -21,6 +21,8 @@
 #include "TVPSystem.h"
 #include "TVPSettings.h"
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 
 namespace krkrsdl3
 {
@@ -575,8 +577,38 @@ void tTVPBasicDrawDevice::Update()
             tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager);
             if (lm)
             {
+                // 逻辑帧率可达数百 Hz（空转 ~1ms/帧），而呈现线程固定 60Hz。
+                // 如果每个逻辑帧都重做整棵图层树的 GPU 合成，GPU 提交量远超呈现
+                // 能力：呈现线程的 BeginFrame 长期因上一帧 fence 未就绪而跳过 →
+                // EndFrame 提前返回、AdvanceMeshSlot 不执行 → 网格顶点/索引游标
+                // 只增不减，越过容量边界（哪怕只差几十字节）就触发 Flush+等 GPU
+                // （Switch 实测一次 3~7 秒，表现为动一下光标就卡死）。
+                // 这里把 GPU 合成限到 ~120Hz（8ms）：远高于 60Hz 呈现不丢帧，
+                // 又不会把逻辑帧数倍放大成 GPU 负载。间隔内直接复用上一帧目标。
+                static std::chrono::steady_clock::time_point s_lastGpuComposite;
+                const auto nowT = std::chrono::steady_clock::now();
+                if (GpuCompositor->HasFrame() && s_lastGpuComposite.time_since_epoch().count() != 0 &&
+                    std::chrono::duration<double, std::milli>(nowT - s_lastGpuComposite).count() < 8.0)
+                {
+                    LastFrameWasGPU = true;
+                    krkrsdl3::TVPNoteCompositePath(true);
+                    return;
+                }
+                s_lastGpuComposite = nowT;
                 krkrsdl3::tTVPCompositorLock lk;
-                if (lm->UpdateToDrawDeviceGPU(GpuCompositor, (int)w, (int)h))
+                const uint64_t u0 = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count();
+                const bool gpuOk = lm->UpdateToDrawDeviceGPU(GpuCompositor, (int)w, (int)h);
+                const double uMs =
+                    (double)((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count() -
+                             u0) /
+                    1000.0;
+                if (uMs >= 100.0)
+                    std::fprintf(stderr, "[SYNC] UpdateGPU total=%.1fms ok=%d\n", uMs, (int)gpuOk);
+                if (gpuOk)
                 {
                     LastFrameWasGPU = true;
                     krkrsdl3::TVPNoteCompositePath(true);
@@ -606,10 +638,18 @@ void tTVPBasicDrawDevice::Update()
     // すべての layer manager の UpdateToDrawDevice を呼ぶ。
     // 外部 GPU 源（Live2D）在 onPaint 里更新目标：需在 BeforeCompletion 之后再
     // 物化回 MainImage，否则 CPU 回退帧会拿到上一帧画面。
-    if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
-        lm->UpdateToDrawDeviceWithExternalMaterialize();
-    else
-        Manager->UpdateToDrawDevice();
+    {
+        const auto c0 = std::chrono::steady_clock::now();
+        if (tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(Manager))
+            lm->UpdateToDrawDeviceWithExternalMaterialize();
+        else
+            Manager->UpdateToDrawDevice();
+        const double cMs = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - c0)
+                               .count();
+        if (cMs >= 100.0)
+            std::fprintf(stderr, "[SYNC] UpdateCPU total=%.1fms\n", cMs);
+    }
 }
 //---------------------------------------------------------------------------
 
@@ -618,6 +658,19 @@ void tTVPBasicDrawDevice::Show()
 {
     // 与独立呈现线程串行化：本函数会把 DrawBuffer 上传成 compositor 贴图，
     // 而呈现线程同时在读同一批贴图。
+    const auto showT0 = std::chrono::steady_clock::now();
+    struct ShowTimer
+    {
+        std::chrono::steady_clock::time_point t0;
+        ~ShowTimer()
+        {
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
+            if (ms >= 100.0)
+                std::fprintf(stderr, "[SYNC] Show held+total=%.1fms\n", ms);
+        }
+    } showTimer{showT0};
     krkrsdl3::tTVPCompositorLock lk;
     if (!Window)
         return;

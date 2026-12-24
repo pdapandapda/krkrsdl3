@@ -257,6 +257,46 @@ public:
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------
+// GPU 转场参数（跨转场 GPU 化）：
+//
+// 原版转场由 handler 在 CPU 上逐像素混合（tTVPTransBlender → RenderManager），
+// GPU 合成路径下希望直接在 GPU 合成时按下述参数快照混合：
+//   - crossfade : dst = mix(src1, src2, phase / PhaseMax)
+//   - universal : crossfade + rule 图驱动（phase/vague/rule）
+//   - scroll    : 平移卷动（from/stay + 像素偏移 phase）
+//
+// handler 若实现 iTVPGpuTransProvider（内置的 crossfade/universal/scroll 都实现了），
+// GPU 合成器直接用参数在 GPU 混合，不再经 CPU 像素计算；不实现的（第三方插件
+// handler 等）继续走原有 CPU 路径，行为不变。
+//---------------------------------------------------------------------------
+enum tTVPGpuTransKind
+{
+    gttCrossFade = 0,
+    gttUniversal = 1,
+    gttScroll = 2
+};
+
+struct tTVPGpuTransDesc
+{
+    tTVPGpuTransKind Kind = gttCrossFade;
+    tjs_int Phase = 0;    // crossfade/universal: 0..PhaseMax；scroll: 像素偏移
+    tjs_int PhaseMax = 255;
+    tjs_int Vague = 0;    // universal: 羽化半径
+    tjs_int From = 0;     // scroll: tTVPScrollTransFrom
+    tjs_int Stay = 0;     // scroll: tTVPScrollTransStay
+    iTVPScanLineProvider* Rule = nullptr; // universal: rule 图（不增引用，仅当时有效）
+};
+
+class iTVPGpuTransProvider
+{
+public:
+    virtual ~iTVPGpuTransProvider() {}
+    // 填充当前帧的 GPU 转场参数；返回 false 表示该 handler 不支持 GPU 计算
+    virtual bool GetGpuTransDesc(tTVPGpuTransDesc* desc) const = 0;
+};
+//---------------------------------------------------------------------------
+
+//---------------------------------------------------------------------------
 // iTVPGiveUpdateTransHandler
 //---------------------------------------------------------------------------
 class iTVPGiveUpdateTransHandler : public iTVPBaseTransHandler

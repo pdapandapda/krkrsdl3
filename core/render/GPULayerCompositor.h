@@ -5,7 +5,9 @@
 
 class tTJSNI_BaseLayer;
 class iTVPTexture2D;
+class iTVPScanLineProvider;
 struct tTVPRect;
+struct tTVPGpuTransDesc;
 namespace krkrsdl3
 {
 class iTVPRenderBackend;
@@ -72,6 +74,17 @@ private:
         void* gpu = nullptr;
         int width = 0, height = 0;
     };
+    // universal 转场 rule 图（8bpp 灰度）→ RGBA GPU 纹理缓存：
+    // 同一 handler 转场期间 rule 不变，按 (provider 指针, 尺寸) 复用；
+    // 隔帧超过几帧未用就当作可能地址重用，重新上传内容。
+    struct RuleTex
+    {
+        iTVPScanLineProvider* src = nullptr;
+        int width = 0;
+        int height = 0;
+        void* gpu = nullptr;
+        uint64_t lastFrame = 0;
+    };
 
     bool RenderNode(tTJSNI_BaseLayer* node,
                     int parentOriginX,
@@ -87,8 +100,15 @@ private:
                    const Ctx& ctx,
                    int blendMode,
                    float opacity);
-    void DrawSolidRect(const tTVPRect& rect, uint32_t colorBytes, const Ctx& ctx, int mode);
+    void DrawSolidRect(const tTVPRect& rect, uint32_t colorBytes, const Ctx& ctx, int mode,
+                       float opacity = 1.0f);
     GroupTarget* AcquireGroupTarget(int w, int h);
+    void* EnsureRuleTexture(iTVPScanLineProvider* rule, int w, int h);
+    // scroll 转场的两块平移矩形绘制（当前 target 已设好并清空）
+    bool DrawScrollMix(void* g1, void* g2, int gtw, int gth, const tTVPGpuTransDesc& td);
+    // TransWithChildren 整树转场：两棵子树分别渲染到临时目标后 GPU 混合再叠加
+    bool RenderTreeTransition(tTJSNI_BaseLayer* node, int ox, int oy, int bw, int bh,
+                              const tTVPRect& clip, const Ctx& ctx);
 
     void DestroyResources();
     void TrimSourceCache();
@@ -101,8 +121,33 @@ private:
     std::vector<SourceTex> sources_;
     std::vector<GroupTarget*> groups_;
     std::vector<TransTex> transTextures_;
+    std::vector<RuleTex> ruleTextures_;
+    // RenderTreeTransition 渲染自身子树时临时跳过本节点的转场判断，避免递归
+    tTJSNI_BaseLayer* skipTransNode_ = nullptr;
     // CPU 侧转场临时位图（仅用于叶子层 DivisibleTransition 计算，随后上传 GPU 纹理）
     class tTVPBaseTexture* transScratch_ = nullptr;
     uint64_t frameId_ = 0;
     bool rendered_ = false;
+
+public:
+    // 性能诊断：最近一次 Render 的细分耗时（ms）与计数（不论快慢都填，供上层汇总打印）
+    struct RenderProf
+    {
+        double totalMs = 0;
+        double uploadMs = 0;     // 普通图层 CU texture 上传到 GPU
+        double transMs = 0;      // 叶子层 divisible 转场 CPU 计算 + 上传
+        double drawMs = 0;       // DrawRect（录制 mesh 命令）
+        double targetMs = 0;     // 新建 RenderTarget（组目标/合成目标）
+        int uploads = 0;
+        int transLayers = 0;      // CPU 转场层数（transScratch 逐像素 + 整张上传）
+        int gpuTransLayers = 0;   // GPU 直接混合的转场层数（crossfade vk2d_trans）
+        int images = 0;
+        int nodes = 0;
+        int newTargets = 0;
+        uint64_t uploadBytes = 0;
+    };
+    const RenderProf& LastRenderProf() const { return prof_; }
+
+private:
+    RenderProf prof_;
 };

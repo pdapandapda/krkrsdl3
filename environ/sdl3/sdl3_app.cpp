@@ -522,6 +522,7 @@ static void ApplyVnDebugLogLevel()
 
 SDL_AppResult SDL_AppInit(void** appstate, int argc, char* argv[])
 {
+    krkrsdl3::TVPNameCompositorThread("main");
 #ifdef _KRKRSDL3_SWITCH
     if (argc > 0 && argv && argv[0] && argv[0][0])
         g_switch_self_path = argv[0];
@@ -2150,6 +2151,7 @@ static void OnSwitchNativeTouch(uint64_t id, float x, float y, int type)
 // 线程状态变量定义在上方的匿名 namespace 里。
 static void PresentThreadMain()
 {
+    krkrsdl3::TVPNameCompositorThread("present");
     // opengl 路径：本线程必须先拿到 GL 上下文。拿不到就直接退出并置不可用，
     // 主线程下一帧会停掉呈现线程、退回单线程渲染。
     if (krkrsdl3::TVPGetRenderBackend() &&

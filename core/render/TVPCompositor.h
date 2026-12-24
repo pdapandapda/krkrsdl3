@@ -55,6 +55,11 @@ void TVPLockCompositor();
 void TVPUnlockCompositor();
 // 锁等待统计（诊断用）：累计等待 ms、次数、单次最大 ms；读取后清零
 void TVPGetCompositorLockStats(double* waitMs, int* waitCount, double* maxMs);
+// 给当前线程起个名字，锁等待/长持有日志里能看出是哪个线程（"main" / "present"）
+void TVPNameCompositorThread(const char* name);
+// 是否正在 GPU 图层合成（GPULayerCompositor::Render）期间：tjsNativeLayer 用它
+// 跳过只有 CPU 转场才需要的整树 Complete() 快照（TransWithChildren+tutDivisible）。
+bool TVPIsGPULayerCompositing();
 
 class tTVPCompositorLock
 {
@@ -293,6 +298,47 @@ public:
                           float v0 = 0.0f,
                           float u1 = 1.0f,
                           float v1 = 1.0f) = 0;
+
+    // GPU 转场（crossfade）：把两张同尺寸纹理按 phase01（0..1）逐通道线性混合，
+    // 画到当前目标像素矩形 (x,y,w,h)，UV 用 (u0,v0)-(u1,v1)。
+    // 仅 Vulkan 覆盖（vk2d_trans.frag）；GL/SW 返回 false，调用方回退 CPU 逐像素转场。
+    virtual bool DrawCrossFade(void* tex1,
+                               void* tex2,
+                               float x,
+                               float y,
+                               float w,
+                               float h,
+                               float u0,
+                               float v0,
+                               float u1,
+                               float v1,
+                               float phase01)
+    {
+        (void)tex1; (void)tex2; (void)x; (void)y; (void)w; (void)h;
+        (void)u0; (void)v0; (void)u1; (void)v1; (void)phase01;
+        return false;
+    }
+
+    // GPU 转场（universal）：按 rule 图 + phase/vague 羽化在两张纹理间混合到当前
+    // 目标矩形。仅 Vulkan 覆盖；默认返回 false 由调用方回退 CPU。
+    virtual bool DrawUniversal(void* tex1,
+                               void* tex2,
+                               void* ruleTex,
+                               float x,
+                               float y,
+                               float w,
+                               float h,
+                               float u0,
+                               float v0,
+                               float u1,
+                               float v1,
+                               float phase,
+                               float vague)
+    {
+        (void)tex1; (void)tex2; (void)ruleTex; (void)x; (void)y; (void)w; (void)h;
+        (void)u0; (void)v0; (void)u1; (void)v1; (void)phase; (void)vague;
+        return false;
+    }
 
     // 批绘制（现代原语）：同一 texture、当前 SetBlend 状态下，一次提交 count 个
     // 四边形。vertices 为 count*4 个交错 (x,y,u,v)（NDC + UV），indices 为空时

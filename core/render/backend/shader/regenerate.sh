@@ -22,8 +22,10 @@ COMPILE frag vk_quad.frag     vk_quad.frag.spv
 COMPILE vert vk2d_quad.vert   vk2d_quad.vert.spv
 COMPILE frag vk2d_quad.frag   vk2d_quad.frag.spv
 COMPILE frag vk2d_layer.frag  vk2d_layer.frag.spv
+COMPILE frag vk2d_trans.frag  vk2d_trans.frag.spv
+COMPILE frag vk2d_trans_univ.frag vk2d_trans_univ.frag.spv
 
-for f in vk_quad.vert.spv vk_quad.frag.spv vk2d_quad.vert.spv vk2d_quad.frag.spv vk2d_layer.frag.spv; do
+for f in vk_quad.vert.spv vk_quad.frag.spv vk2d_quad.vert.spv vk2d_quad.frag.spv vk2d_layer.frag.spv vk2d_trans.frag.spv vk2d_trans_univ.frag.spv; do
     VALIDATE "$f"
 done
 
@@ -60,6 +62,14 @@ open('vulkan_shaders2d.h', 'w').write(f"""// 自动生成：由 GLSL 经 glslang
 // Layer 合成片元着色器（软件 RenderManager bm* 语义）
 // 源文件: shader/vk2d_layer.frag
 {to_c_array('vk2d_layer.frag.spv', 'kVulkan2DLayerFragSpv')}
+
+// 转场片元着色器（GPULayerCompositor 的 InTransition 叶子层 GPU 混合）
+// 源文件: shader/vk2d_trans.frag
+{to_c_array('vk2d_trans.frag.spv', 'kVulkan2DTransFragSpv')}
+
+// 通用转场片元着色器（rule 图 + vague 羽化）
+// 源文件: shader/vk2d_trans_univ.frag
+{to_c_array('vk2d_trans_univ.frag.spv', 'kVulkan2DTransUnivFragSpv')}
 """)
 print("vulkan_shaders.h / vulkan_shaders2d.h regenerated")
 PYEOF
