@@ -20,6 +20,7 @@
 #include <vector>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 /*
         Text stream is used by TJS's Array.save, Dictionary.saveStruct etc.
@@ -701,6 +702,7 @@ class tTVPTextWriteStream : public iTJSTextWriteStream
     static const size_t WRITE_FLUSH_THRESHOLD = 512 * 1024;
     std::vector<tjs_uint8> PendingWrite;
     std::vector<tjs_wchar> WideScratch;
+    std::vector<tjs_char> Utf8Scratch;
 
     // 耗时打点（仅写入耗时 >=30ms 时在析构打印 [TEXTWR]）
     ttstr ProfName;
@@ -966,7 +968,30 @@ public:
     {
         if (!chars || len <= 0)
             return;
-        WriteChars(chars, len);
+        // 定长切片（可能不以下一个字符为 0 结尾）：纯 ASCII 且无压缩/加密时直接展开；
+        // 其余情况复制一份到带终止符的暂存区，避免 UTF-8 转换越界读入切片后的内容。
+        if (CryptMode == -1)
+        {
+            bool ascii = true;
+            for (tjs_int i = 0; i < len; i++)
+            {
+                if ((tjs_uint8)chars[i] >= 0x80)
+                {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii)
+            {
+                AppendAsciiAsUtf16(chars, (size_t)len);
+                return;
+            }
+        }
+        if (Utf8Scratch.size() < (size_t)len + 1)
+            Utf8Scratch.resize((size_t)len + 1);
+        memcpy(Utf8Scratch.data(), chars, (size_t)len * sizeof(tjs_char));
+        Utf8Scratch[len] = 0;
+        WriteChars(Utf8Scratch.data(), len);
     }
 
     void Write(const ttstr& targ)
@@ -984,7 +1009,8 @@ public:
     {
         // 快速路径：saveStruct 单次要写十万余次零碎片段，绝大多数是缩进/键名/逗号
         // 等纯 ASCII。直接逐字节展开追加，省掉每次的 new/delete 与两趟 UTF-8 扫描。
-        if (CryptMode != 1)
+        // 仅限无加密无压缩模式：CryptMode==2 必须把数据交给 zlib 压缩流，不能进 PendingWrite。
+        if (CryptMode == -1)
         {
             bool ascii = true;
             for (tjs_int i = 0; i < slen; i++)
